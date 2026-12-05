@@ -24,7 +24,11 @@ dependencies = [
     "safetensors>=0.5.0",
     "etils[epath]>=1.10.0",
     "pyyaml>=6.0.0",
+    "flatbuffers>=24.3.25",
 ]
+
+[project.scripts]
+realesrgan-jax = "realesrgan_jax.cli:main"
 
 [dependency-groups]
 dev = [
@@ -33,7 +37,8 @@ dev = [
     "pyright>=1.1.390",
 ]
 reference = [
-    "torch>=2.5.0",
+    "torch>=2.6.0",
+    "torchvision>=0.21.0",
 ]
 
 [[tool.uv.index]]
@@ -43,6 +48,7 @@ explicit = true
 
 [tool.uv.sources]
 torch = { index = "pytorch-cpu" }
+torchvision = { index = "pytorch-cpu" }
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/realesrgan_jax"]
@@ -57,6 +63,9 @@ ignore = ["F722"]  # jaxtyping shape annotations use multi-token strings
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+markers = [
+    "parity: numerical parity checks against upstream PyTorch (requires the 'reference' group)",
+]
 
 [tool.pyright]
 pythonVersion = "3.13"
