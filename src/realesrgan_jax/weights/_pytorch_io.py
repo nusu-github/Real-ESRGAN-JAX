@@ -394,9 +394,12 @@ def _load_legacy_checkpoint(path: Path) -> Any:
             )
         _protocol_version = _RestrictedTorchUnpickler(f).load()
         sys_info = _RestrictedTorchUnpickler(f).load()
-        little_endian = (
-            bool(sys_info.get("little_endian", True)) if isinstance(sys_info, dict) else True
-        )
+        if not isinstance(sys_info, Mapping):
+            raise ValueError(
+                f"Legacy checkpoint '{path}' has a malformed sys_info record "
+                f"({type(sys_info).__name__})"
+            )
+        little_endian = bool(sys_info.get("little_endian", True))
 
         legacy_storages: dict[str, _LazyStorageRef] = {}
         obj = _RestrictedTorchUnpickler(
@@ -405,11 +408,18 @@ def _load_legacy_checkpoint(path: Path) -> Any:
             legacy_storages=legacy_storages,
         ).load()
         storage_keys = _RestrictedTorchUnpickler(f).load()
+        if not isinstance(storage_keys, list):
+            raise ValueError(
+                f"Legacy checkpoint '{path}' has a malformed storage_keys record "
+                f"({type(storage_keys).__name__})"
+            )
 
         count_fmt = "<q" if little_endian else ">q"
         loaded_storages: dict[str, np.ndarray] = {}
         for key in storage_keys:
             key_str = str(key)
+            if key_str not in legacy_storages:
+                raise ValueError(f"Legacy checkpoint '{path}' lists unknown storage '{key_str}'")
             ref = legacy_storages[key_str]
             header = f.read(8)
             if len(header) != 8:

@@ -66,6 +66,9 @@ class RRDBNetConfig:
         num_grow_ch: Growth channels inside each :class:`ResidualDenseBlock`.
         dtype: Computation floating-point precision.
         param_dtype: Parameter storage floating-point precision.
+        remat: Rematerialize each :class:`RRDB` block during backpropagation
+            (``nnx.remat``), trading recomputation for lower activation memory.
+            Outputs, gradients, and parameter paths are identical either way.
     """
 
     num_in_ch: int = 3
@@ -76,6 +79,7 @@ class RRDBNetConfig:
     num_grow_ch: int = 32
     dtype: Precision = Precision.FLOAT32
     param_dtype: Precision = Precision.FLOAT32
+    remat: bool = False
 
     def __post_init__(self) -> None:
         if self.scale not in (1, 2, 4):
@@ -168,6 +172,12 @@ class RRDB(nnx.Module):
         return out * jnp.asarray(_RESIDUAL_SCALE, dtype=out.dtype) + x
 
 
+@nnx.remat
+def _remat_block_call(block: RRDB, x: ImageNHWC) -> ImageNHWC:
+    """Apply ``block`` with activations recomputed during the backward pass."""
+    return block(x)
+
+
 class RRDBNet(nnx.Module):
     """ESRGAN / Real-ESRGAN generator using Residual-in-Residual Dense Blocks.
 
@@ -238,7 +248,7 @@ class RRDBNet(nnx.Module):
         feat = self.conv_first(feat)
         body_out = feat
         for block in self.body:
-            body_out = block(body_out)
+            body_out = _remat_block_call(block, body_out) if self.config.remat else block(body_out)
         body_feat = self.conv_body(body_out)
         feat = feat + body_feat
 

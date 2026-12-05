@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import dataclasses
+
 import jax
 import jax.numpy as jnp
 import numpy as np
@@ -108,6 +110,28 @@ class TestRRDBNet:
         np.testing.assert_allclose(rdb(x), x, atol=1e-6)
         # Zeroed RRDB: three identity RDBs followed by out * 0.2 + x == 1.2 * x.
         np.testing.assert_allclose(rrdb(x), 1.2 * x, atol=1e-6)
+
+    def test_remat_matches_plain_forward_and_gradients(self) -> None:
+        base = RRDBNetConfig(scale=4, num_feat=8, num_block=2, num_grow_ch=4)
+        plain = RRDBNet(base, rngs=nnx.Rngs(0))
+        remat = RRDBNet(dataclasses.replace(base, remat=True), rngs=nnx.Rngs(0))
+        x = jax.random.uniform(jax.random.PRNGKey(3), (1, 6, 6, 3))
+
+        def loss_fn(m: RRDBNet) -> jax.Array:
+            return jnp.mean(m(x) ** 2)
+
+        @nnx.jit
+        def value_and_grad(m: RRDBNet) -> tuple[jax.Array, nnx.State]:
+            return nnx.value_and_grad(loss_fn)(m)
+
+        loss_p, grads_p = value_and_grad(plain)
+        loss_r, grads_r = value_and_grad(remat)
+        np.testing.assert_allclose(loss_r, loss_p, rtol=1e-6)
+        flat_p = dict(nnx.to_flat_state(grads_p))
+        flat_r = dict(nnx.to_flat_state(grads_r))
+        assert flat_p.keys() == flat_r.keys()
+        for path, g in flat_p.items():
+            np.testing.assert_allclose(flat_r[path], g, rtol=1e-5, atol=1e-7)
 
     def test_mixed_precision_compute_dtype(self) -> None:
         cfg = RRDBNetConfig(

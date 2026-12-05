@@ -46,6 +46,10 @@ from realesrgan_jax.weights import (
 # Pure-Python synthetic PyTorch checkpoint writers (ZIP and legacy formats)
 # ---------------------------------------------------------------------------
 
+_LEGACY_MAGIC = 0x1950A86A20F9469CFC6C
+# Pickle invoking os.system("echo") when loaded by an unrestricted unpickler.
+_MALICIOUS_PICKLE = b"\x80\x02cos\nsystem\n(X\x04\x00\x00\x00echotR."
+
 _DTYPE_TO_TORCH_STORAGE: dict[np.dtype[Any], str] = {
     np.dtype(np.float32): "FloatStorage",
     np.dtype(np.float64): "DoubleStorage",
@@ -338,6 +342,39 @@ class TestPyTorchIOAndSafetensors:
         with zipfile.ZipFile(pth, "w") as zf:
             zf.writestr("archive/data.pkl", bad_pkl)
         with pytest.raises(pickle.UnpicklingError, match="Disallowed global"):
+            load_pytorch_state_dict(pth)
+
+    @pytest.mark.parametrize(
+        ("records", "error", "match"),
+        [
+            # Malicious global in the legacy magic-number header.
+            (("malicious",), pickle.UnpicklingError, "Disallowed global"),
+            (
+                (_LEGACY_MAGIC, 1001, {"little_endian": True}, {}, "malicious"),
+                pickle.UnpicklingError,
+                "Disallowed global",
+            ),
+            ((0xDEADBEEF,), ValueError, "magic"),
+            ((_LEGACY_MAGIC, 1001, [1, 2, 3], {}, []), ValueError, "sys_info"),
+            ((_LEGACY_MAGIC, 1001, {"little_endian": True}, {}, "ab"), ValueError, "storage_keys"),
+        ],
+        ids=["header-global", "storage-keys-global", "bad-magic", "sys-info", "storage-keys"],
+    )
+    def test_legacy_reader_rejects_malicious_or_malformed_records(
+        self,
+        tmp_path: Path,
+        records: tuple[Any, ...],
+        error: type[Exception],
+        match: str,
+    ) -> None:
+        pth = tmp_path / "legacy.pth"
+        with pth.open("wb") as f:
+            for record in records:
+                if record == "malicious":
+                    f.write(_MALICIOUS_PICKLE)
+                else:
+                    pickle.dump(record, f, protocol=2)
+        with pytest.raises(error, match=match):
             load_pytorch_state_dict(pth)
 
     def test_safetensors_roundtrip_and_strict_checks(self, tmp_path: Path) -> None:
