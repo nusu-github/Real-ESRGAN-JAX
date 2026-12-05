@@ -41,10 +41,8 @@ from realesrgan_jax.face._stylegan2 import (
 )
 from realesrgan_jax.face._weights import (
     PRETRAINED_FACE_MODELS,
-    download_face_weights,
     load_gfpgan_weights,
     load_parsenet_weights,
-    load_pytorch_state_dict,
     load_retinaface_weights,
 )
 
@@ -76,13 +74,11 @@ __all__ = [
     "decode_boxes",
     "decode_landmarks",
     "detect_faces",
-    "download_face_weights",
     "estimate_similarity_transform",
     "get_face_template",
     "invert_affine_matrix",
     "load_gfpgan_weights",
     "load_parsenet_weights",
-    "load_pytorch_state_dict",
     "load_retinaface_weights",
     "nms_boxes",
     "paste_face_back",

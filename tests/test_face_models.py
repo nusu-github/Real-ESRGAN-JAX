@@ -3,7 +3,6 @@
 import io
 import math
 import pickle
-import struct
 import zipfile
 from pathlib import Path
 from typing import Any
@@ -13,7 +12,6 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 from flax import nnx
-from safetensors.numpy import save_file as save_safetensors_file
 
 from realesrgan_jax.face import (
     ConstantInput,
@@ -33,13 +31,13 @@ from realesrgan_jax.face import (
     decode_landmarks,
     load_gfpgan_weights,
     load_parsenet_weights,
-    load_pytorch_state_dict,
     load_retinaface_weights,
     nms_boxes,
 )
+from realesrgan_jax.weights import load_pytorch_state_dict
 
 # ---------------------------------------------------------------------------
-# Helpers to synthesize PyTorch ZIP and legacy .pth checkpoints without torch
+# Helper to synthesize a PyTorch ZIP .pth checkpoint without torch
 # ---------------------------------------------------------------------------
 
 
@@ -52,22 +50,11 @@ class _FakeRebuildTensorV2:
         self.arr = arr
 
 
-def _write_synthetic_pytorch_zip_pth(
-    path: Path,
-    tensors: dict[str, np.ndarray],
-    *,
-    wrapper_key: str | None = None,
-    bfloat16_keys: set[str] | None = None,
-) -> None:
+def _write_synthetic_pytorch_zip_pth(path: Path, tensors: dict[str, np.ndarray]) -> None:
     """Write a PyTorch ZIP-format ``.pth`` archive readable by ``load_pytorch_state_dict``."""
-    bf16_keys = bfloat16_keys or set()
     dtype_to_storage = {
         np.dtype("float32"): "FloatStorage",
-        np.dtype("float64"): "DoubleStorage",
-        np.dtype("float16"): "HalfStorage",
         np.dtype("int64"): "LongStorage",
-        np.dtype("int32"): "IntStorage",
-        np.dtype("uint8"): "ByteStorage",
     }
 
     storage_payloads: dict[str, bytes] = {}
@@ -76,21 +63,11 @@ def _write_synthetic_pytorch_zip_pth(
 
     for idx, (name, arr) in enumerate(tensors.items()):
         key = str(idx)
-        if name in bf16_keys:
-            f32 = np.ascontiguousarray(arr, dtype="<f4")
-            u16 = (f32.view("<u4") >> np.uint32(16)).astype("<u2")
-            storage_type = "BFloat16Storage"
-            storage_payloads[key] = u16.tobytes()
-            storage_meta[key] = (storage_type, int(u16.size))
-            payload_dict[name] = _FakeRebuildTensorV2(key, storage_type, u16)
-        else:
-            c_arr = np.ascontiguousarray(arr)
-            storage_type = dtype_to_storage[c_arr.dtype]
-            storage_payloads[key] = c_arr.tobytes()
-            storage_meta[key] = (storage_type, int(c_arr.size))
-            payload_dict[name] = _FakeRebuildTensorV2(key, storage_type, c_arr)
-
-    root_obj: Any = {wrapper_key: payload_dict} if wrapper_key is not None else payload_dict
+        c_arr = np.ascontiguousarray(arr)
+        storage_type = dtype_to_storage[c_arr.dtype]
+        storage_payloads[key] = c_arr.tobytes()
+        storage_meta[key] = (storage_type, int(c_arr.size))
+        payload_dict[name] = _FakeRebuildTensorV2(key, storage_type, c_arr)
 
     class _StorageMarker:
         def __init__(self, key: str) -> None:
@@ -129,73 +106,13 @@ def _write_synthetic_pytorch_zip_pth(
             super().save(obj, save_persistent_id=save_persistent_id)
 
     buf = io.BytesIO()
-    _DirectTorchPickler(buf, protocol=2).dump(root_obj)
+    _DirectTorchPickler(buf, protocol=2).dump(payload_dict)
 
     with zipfile.ZipFile(path, "w") as zf:
         zf.writestr("archive/byteorder", "little")
         zf.writestr("archive/data.pkl", buf.getvalue())
         for skey, raw in storage_payloads.items():
             zf.writestr(f"archive/data/{skey}", raw)
-
-
-def _write_synthetic_legacy_pytorch_pth(path: Path, tensors: dict[str, np.ndarray]) -> None:
-    """Write a legacy pre-1.6 non-ZIP PyTorch checkpoint readable by ``load_pytorch_state_dict``."""
-    storage_payloads: dict[str, tuple[np.ndarray, str]] = {}
-    payload_dict: dict[str, Any] = {}
-    for idx, (name, arr) in enumerate(tensors.items()):
-        c_arr = np.ascontiguousarray(arr, dtype="<f4")
-        skey = str(idx)
-        storage_payloads[skey] = (c_arr, "FloatStorage")
-        payload_dict[name] = _FakeRebuildTensorV2(skey, "FloatStorage", c_arr)
-
-    class _StorageMarker:
-        def __init__(self, key: str) -> None:
-            self.key = key
-
-    class _StorageClassRef:
-        def __init__(self, name: str) -> None:
-            self.name = name
-
-    class _LegacyPickler(pickle._Pickler):  # type: ignore[attr-defined]
-        def persistent_id(self, obj: Any) -> Any:
-            if isinstance(obj, _StorageMarker):
-                arr, stype = storage_payloads[obj.key]
-                return ("storage", _StorageClassRef(stype), obj.key, "cpu", int(arr.size))
-            return None
-
-        def save(self, obj: Any, save_persistent_id: bool = True) -> None:
-            if isinstance(obj, _StorageClassRef):
-                self.write(f"ctorch\n{obj.name}\n".encode("ascii"))
-                return
-            if isinstance(obj, _FakeRebuildTensorV2):
-                self.write(b"ctorch._utils\n_rebuild_tensor_v2\n")
-                arr = obj.arr
-                elem_strides = tuple(s // arr.itemsize for s in arr.strides)
-                args = (
-                    _StorageMarker(obj.storage_key),
-                    0,
-                    tuple(arr.shape),
-                    elem_strides,
-                    False,
-                    {},
-                )
-                self.save(args)
-                self.write(b"R")
-                return
-            super().save(obj, save_persistent_id=save_persistent_id)
-
-    with path.open("wb") as f:
-        pickle.dump(0x1950A86A20F9469CFC6C, f, protocol=2)
-        pickle.dump(1001, f, protocol=2)
-        sys_info = {"protocol_version": 1001, "little_endian": True, "type_sizes": {}}
-        pickle.dump(sys_info, f, protocol=2)
-        _LegacyPickler(f, protocol=2).dump(payload_dict)
-        keys = list(storage_payloads.keys())
-        pickle.dump(keys, f, protocol=2)
-        for skey in keys:
-            arr, _ = storage_payloads[skey]
-            f.write(struct.pack("<Q", int(arr.size)))
-            f.write(arr.tobytes())
 
 
 # ---------------------------------------------------------------------------
@@ -440,78 +357,8 @@ def test_gfpganv1clean_forward_pyramid_and_jit(sft_half: bool) -> None:
 
 
 # ---------------------------------------------------------------------------
-# Pure Python/NumPy .pth reader & NCHW->NHWC weight conversion tests
+# NCHW->NHWC weight conversion tests
 # ---------------------------------------------------------------------------
-
-
-def test_load_pytorch_state_dict_zip_legacy_bfloat16_and_safetensors(tmp_path: Path) -> None:
-    rng = np.random.default_rng(7)
-    t_f32 = rng.standard_normal((4, 3, 3, 3)).astype(np.float32)
-    t_bf16_src = rng.standard_normal((8, 4)).astype(np.float32)
-    t_i64 = np.array([1, 2, 3], dtype=np.int64)
-
-    # 1) Modern ZIP .pth with params_ema wrapper, module. prefix, and bfloat16 storage
-    zip_path = tmp_path / "model_zip.pth"
-    _write_synthetic_pytorch_zip_pth(
-        zip_path,
-        {"module.conv.weight": t_f32, "module.bf16_w": t_bf16_src, "meta.step": t_i64},
-        wrapper_key="params_ema",
-        bfloat16_keys={"module.bf16_w"},
-    )
-    loaded_zip = load_pytorch_state_dict(zip_path)
-    np.testing.assert_array_equal(loaded_zip["conv.weight"], t_f32)
-    np.testing.assert_array_equal(loaded_zip["meta.step"], t_i64)
-    # bfloat16 preserves top 16 bits of float32
-    expected_bf16 = (t_bf16_src.view(np.uint32) & np.uint32(0xFFFF0000)).view(np.float32)
-    np.testing.assert_array_equal(loaded_zip["bf16_w"], expected_bf16)
-
-    # 2) Legacy non-ZIP .pth
-    legacy_path = tmp_path / "model_legacy.pth"
-    _write_synthetic_legacy_pytorch_pth(legacy_path, {"module.w": t_f32})
-    loaded_legacy = load_pytorch_state_dict(legacy_path)
-    np.testing.assert_array_equal(loaded_legacy["w"], t_f32)
-
-    # 3) Safetensors
-    st_path = tmp_path / "model.safetensors"
-    save_safetensors_file({"conv.weight": t_f32}, str(st_path))
-    loaded_st = load_pytorch_state_dict(st_path)
-    np.testing.assert_array_equal(loaded_st["conv.weight"], t_f32)
-
-
-def test_load_pytorch_state_dict_rejects_disallowed_globals_and_bad_magic(tmp_path: Path) -> None:
-    # Protocol-2 pickle payload referencing a disallowed global (os.system)
-    malicious_pkl = b"\x80\x02cos\nsystem\n(X\x04\x00\x00\x00echotR."
-
-    # 1) Rejected inside a ZIP-format .pth archive
-    bad_zip = tmp_path / "malicious_zip.pth"
-    with zipfile.ZipFile(bad_zip, "w") as zf:
-        zf.writestr("archive/data.pkl", malicious_pkl)
-    with pytest.raises(pickle.UnpicklingError, match="Disallowed global"):
-        load_pytorch_state_dict(bad_zip)
-
-    # 2) Rejected inside a legacy non-ZIP .pth header (first sequential pickle)
-    bad_legacy_header = tmp_path / "malicious_legacy_header.pth"
-    bad_legacy_header.write_bytes(malicious_pkl)
-    with pytest.raises(pickle.UnpicklingError, match="Disallowed global"):
-        load_pytorch_state_dict(bad_legacy_header)
-
-    # 3) Rejected inside a legacy non-ZIP .pth storage_keys section
-    bad_legacy_keys = tmp_path / "malicious_legacy_keys.pth"
-    with bad_legacy_keys.open("wb") as f:
-        pickle.dump(0x1950A86A20F9469CFC6C, f, protocol=2)
-        pickle.dump(1001, f, protocol=2)
-        pickle.dump({"little_endian": True}, f, protocol=2)
-        pickle.dump({}, f, protocol=2)
-        f.write(malicious_pkl)
-    with pytest.raises(pickle.UnpicklingError, match="Disallowed global"):
-        load_pytorch_state_dict(bad_legacy_keys)
-
-    # 4) Invalid legacy magic number raises ValueError
-    bad_magic = tmp_path / "bad_magic.pth"
-    with bad_magic.open("wb") as f:
-        pickle.dump(0xDEADBEEF, f, protocol=2)
-    with pytest.raises(ValueError, match="Invalid legacy PyTorch magic number"):
-        load_pytorch_state_dict(bad_magic)
 
 
 def _export_nnx_conv_to_pt(
@@ -622,9 +469,12 @@ def test_synthetic_retinaface_weight_loading_strict(backbone: str, tmp_path: Pat
         for idx, head in enumerate(jax_h):
             _export_nnx_conv_to_pt(pt, head.conv1x1, f"{pt_h}.{idx}.conv1x1", rng)
 
+    # Official facexlib detector checkpoints were saved from DataParallel, so every key
+    # carries a "module." prefix; round-trip through the canonical .pth reader.
     ckpt_path = tmp_path / f"retinaface_{backbone}.pth"
-    _write_synthetic_pytorch_zip_pth(ckpt_path, pt)
+    _write_synthetic_pytorch_zip_pth(ckpt_path, {f"module.{k}": v for k, v in pt.items()})
     loaded = load_pytorch_state_dict(ckpt_path)
+    assert all(k.startswith("module.") for k in loaded)
 
     load_retinaface_weights(model, loaded, strict=True)
     # Verify transposed kernel matches PyTorch weight exactly
@@ -633,7 +483,7 @@ def test_synthetic_retinaface_weight_loading_strict(backbone: str, tmp_path: Pat
 
     # Strict mode rejects missing keys
     bad = dict(loaded)
-    bad.pop("ClassHead.0.conv1x1.bias")
+    bad.pop("module.ClassHead.0.conv1x1.bias")
     with pytest.raises(KeyError, match="Missing keys"):
         load_retinaface_weights(model, bad, strict=True)
 

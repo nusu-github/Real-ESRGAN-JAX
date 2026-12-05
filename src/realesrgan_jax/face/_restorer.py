@@ -21,13 +21,13 @@ from realesrgan_jax.face._gfpgan import GFPGANConfig, GFPGANv1Clean
 from realesrgan_jax.face._parsenet import ParseNet, ParseNetConfig
 from realesrgan_jax.face._retinaface import RetinaFace, RetinaFaceConfig, detect_faces
 from realesrgan_jax.face._weights import (
-    download_face_weights,
+    PRETRAINED_FACE_MODELS,
     load_gfpgan_weights,
     load_parsenet_weights,
-    load_pytorch_state_dict,
     load_retinaface_weights,
 )
 from realesrgan_jax.types import Precision, PRNGKey
+from realesrgan_jax.weights import download_weights, load_pytorch_state_dict
 
 
 @dataclass(frozen=True, slots=True)
@@ -160,7 +160,22 @@ class FaceRestorer:
         cache_dir: str | Path | None = None,
         rngs: nnx.Rngs | None = None,
     ) -> "FaceRestorer":
-        """Download and initialize official pretrained GFPGAN, RetinaFace, and ParseNet models."""
+        """Download and initialize official pretrained GFPGAN, RetinaFace, and ParseNet models.
+
+        Args:
+            gfpgan_model: GFPGAN key in :data:`PRETRAINED_FACE_MODELS`
+                (``"gfpgan_v1.2"``, ``"gfpgan_v1.3"``, or ``"gfpgan_v1.4"``).
+            config: Pipeline configuration; defaults to :class:`FaceRestorerConfig`.
+            cache_dir: Weight cache directory passed to
+                :func:`realesrgan_jax.weights.download_weights`.
+            rngs: Initialization RNGs (overwritten by the loaded weights).
+
+        Returns:
+            A ready-to-use :class:`FaceRestorer`.
+
+        Raises:
+            KeyError: If ``gfpgan_model`` is not a registered GFPGAN checkpoint.
+        """
         cfg = config if config is not None else FaceRestorerConfig()
         init_rngs = rngs if rngs is not None else nnx.Rngs(0)
 
@@ -172,7 +187,12 @@ class FaceRestorer:
             ),
             rngs=init_rngs,
         )
-        gfpgan_path = download_face_weights(gfpgan_model, cache_dir=cache_dir)
+        if not gfpgan_model.startswith("gfpgan_") or gfpgan_model not in PRETRAINED_FACE_MODELS:
+            raise KeyError(
+                f"Unknown GFPGAN checkpoint {gfpgan_model!r}. Expected one of "
+                f"{sorted(k for k in PRETRAINED_FACE_MODELS if k.startswith('gfpgan_'))}."
+            )
+        gfpgan_path = download_weights(PRETRAINED_FACE_MODELS[gfpgan_model], cache_dir=cache_dir)
         load_gfpgan_weights(gfpgan, load_pytorch_state_dict(gfpgan_path))
 
         detector: RetinaFace | None = None
@@ -186,13 +206,13 @@ class FaceRestorer:
                 RetinaFaceConfig(backbone=cfg.det_backbone, precision=cfg.precision),
                 rngs=init_rngs,
             )
-            det_path = download_face_weights(det_name, cache_dir=cache_dir)
+            det_path = download_weights(PRETRAINED_FACE_MODELS[det_name], cache_dir=cache_dir)
             load_retinaface_weights(detector, load_pytorch_state_dict(det_path))
 
         parser: ParseNet | None = None
         if cfg.use_parse and not cfg.has_aligned:
             parser = ParseNet(ParseNetConfig(precision=cfg.precision), rngs=init_rngs)
-            parse_path = download_face_weights("parsenet", cache_dir=cache_dir)
+            parse_path = download_weights(PRETRAINED_FACE_MODELS["parsenet"], cache_dir=cache_dir)
             load_parsenet_weights(parser, load_pytorch_state_dict(parse_path))
 
         return cls(gfpgan=gfpgan, detector=detector, parser=parser, config=cfg)
