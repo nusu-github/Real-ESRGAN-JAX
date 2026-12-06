@@ -2,9 +2,13 @@
 
 from __future__ import annotations
 
+from typing import TYPE_CHECKING
+
 import jax
 import jax.numpy as jnp
-from flax import nnx
+
+if TYPE_CHECKING:
+    from flax import nnx
 
 
 def interpolate_params(
@@ -43,9 +47,7 @@ def interpolate_params(
         arr_a = jnp.asarray(a)
         arr_b = jnp.asarray(b)
         if arr_a.shape != arr_b.shape:
-            raise ValueError(
-                f"Shape mismatch at leaf {idx}: {arr_a.shape} vs {arr_b.shape}"
-            )
+            raise ValueError(f"Shape mismatch at leaf {idx}: {arr_a.shape} vs {arr_b.shape}")
         w_a = jnp.asarray(alpha, dtype=arr_a.dtype)
         w_b = jnp.asarray(1.0 - alpha, dtype=arr_a.dtype)
         blended_leaves.append(arr_a * w_a + arr_b.astype(arr_a.dtype) * w_b)

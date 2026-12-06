@@ -7,7 +7,11 @@ Example:
     >>> from flax import nnx  # doctest: +SKIP
     >>> from realesrgan_jax.data import DatasetConfig, build_realesrgan_dataset
     >>> from realesrgan_jax.training import (
-    ...     CheckpointConfig, RealESRNetTrainConfig, TrainingCheckpointer, train_realesrnet)
+    ...     CheckpointConfig,
+    ...     RealESRNetTrainConfig,
+    ...     TrainingCheckpointer,
+    ...     train_realesrnet,
+    ... )
     >>> config = RealESRNetTrainConfig(total_iter=1000)
     >>> data = iter(build_realesrgan_dataset(DatasetConfig(gt_root="datasets/DF2K")))
     >>> with TrainingCheckpointer(CheckpointConfig(directory="ckpt")) as ckpt:

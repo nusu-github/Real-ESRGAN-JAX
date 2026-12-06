@@ -9,15 +9,19 @@ static-shape XLA execution.
 from __future__ import annotations
 
 import math
-from collections.abc import Sequence
 from dataclasses import dataclass
 from enum import StrEnum
+from typing import TYPE_CHECKING
 
 import jax
 import jax.numpy as jnp
 import numpy as np
-from numpy.typing import NDArray
 from scipy import special
+
+if TYPE_CHECKING:
+    from collections.abc import Sequence
+
+    from numpy.typing import NDArray
 
 
 class KernelType(StrEnum):
@@ -332,9 +336,7 @@ def circular_lowpass_kernel(
     if pad_to != 0:
         _validate_odd_kernel_size(pad_to)
         if pad_to < kernel_size:
-            raise ValueError(
-                f"pad_to ({pad_to}) must be 0 or >= kernel_size ({kernel_size})."
-            )
+            raise ValueError(f"pad_to ({pad_to}) must be 0 or >= kernel_size ({kernel_size}).")
 
     center = (kernel_size - 1) / 2.0
     x, y = np.indices((kernel_size, kernel_size), dtype=np.float64)
@@ -463,9 +465,7 @@ def gaussian_kernel_1d(kernel_size: int, sigma: float = 0.0) -> jax.Array:
     ``0.3 * ((kernel_size - 1) * 0.5 - 1.0) + 0.8``.
     """
     _validate_odd_kernel_size(kernel_size)
-    effective_sigma = (
-        0.3 * ((kernel_size - 1) * 0.5 - 1.0) + 0.8 if sigma <= 0.0 else float(sigma)
-    )
+    effective_sigma = 0.3 * ((kernel_size - 1) * 0.5 - 1.0) + 0.8 if sigma <= 0.0 else float(sigma)
     ax = jnp.arange(kernel_size, dtype=jnp.float32) - (kernel_size - 1) * 0.5
     kernel = jnp.exp(-0.5 * jnp.square(ax / effective_sigma))
     return kernel / jnp.sum(kernel)

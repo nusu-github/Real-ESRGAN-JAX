@@ -400,17 +400,17 @@ class _ResNet50Backbone(nnx.Module):
                 rngs=rngs,
             )
         ]
-        for _ in range(1, blocks):
-            layers.append(
-                _Bottleneck(
-                    outplanes,
-                    planes,
-                    stride=1,
-                    has_downsample=False,
-                    dtype=dtype,
-                    rngs=rngs,
-                )
+        layers.extend(
+            _Bottleneck(
+                outplanes,
+                planes,
+                stride=1,
+                has_downsample=False,
+                dtype=dtype,
+                rngs=rngs,
             )
+            for _ in range(1, blocks)
+        )
         return nnx.List(layers)
 
     def __call__(self, x: Array, *, use_running_average: bool = True) -> tuple[Array, Array, Array]:

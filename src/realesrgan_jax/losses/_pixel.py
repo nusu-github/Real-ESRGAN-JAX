@@ -26,9 +26,7 @@ def _weight_reduce_loss(
     mode = ReductionMode(reduction)
     if weight is not None:
         if weight.ndim != loss.ndim:
-            raise ValueError(
-                f"weight ndim ({weight.ndim}) must match loss ndim ({loss.ndim})."
-            )
+            raise ValueError(f"weight ndim ({weight.ndim}) must match loss ndim ({loss.ndim}).")
         if weight.shape[-1] not in (1, loss.shape[-1]):
             raise ValueError(
                 f"weight channel dim ({weight.shape[-1]}) must be 1 or match "

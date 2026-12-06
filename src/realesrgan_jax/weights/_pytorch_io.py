@@ -43,9 +43,7 @@ _STORAGE_SPECS: dict[str, _StorageTypeSpec] = {
     "FloatStorage": _StorageTypeSpec("FloatStorage", 4, "<f4", ">f4"),
     "DoubleStorage": _StorageTypeSpec("DoubleStorage", 8, "<f8", ">f8"),
     "HalfStorage": _StorageTypeSpec("HalfStorage", 2, "<f2", ">f2"),
-    "BFloat16Storage": _StorageTypeSpec(
-        "BFloat16Storage", 2, "<u2", ">u2", is_bfloat16=True
-    ),
+    "BFloat16Storage": _StorageTypeSpec("BFloat16Storage", 2, "<u2", ">u2", is_bfloat16=True),
     "LongStorage": _StorageTypeSpec("LongStorage", 8, "<i8", ">i8"),
     "IntStorage": _StorageTypeSpec("IntStorage", 4, "<i4", ">i4"),
     "ShortStorage": _StorageTypeSpec("ShortStorage", 2, "<i2", ">i2"),
@@ -115,9 +113,7 @@ def _materialize_tensor(
         return np.empty(shape, dtype=storage_arr.dtype)
 
     if len(strides_elems) != len(shape):
-        raise ValueError(
-            f"Stride rank {len(strides_elems)} does not match shape rank {len(shape)}"
-        )
+        raise ValueError(f"Stride rank {len(strides_elems)} does not match shape rank {len(shape)}")
 
     # Validate bounds before calling as_strided.
     max_index = offset + sum((d - 1) * max(s, 0) for d, s in zip(shape, strides_elems, strict=True))
@@ -294,9 +290,7 @@ class _RestrictedTorchUnpickler(pickle.Unpickler):
         if module == "torch.nn.parameter" and name == "Parameter":
             return _rebuild_parameter
 
-        raise pickle.UnpicklingError(
-            f"Disallowed global '{module}.{name}' in PyTorch checkpoint"
-        )
+        raise pickle.UnpicklingError(f"Disallowed global '{module}.{name}' in PyTorch checkpoint")
 
     def persistent_load(self, pid: Any) -> Any:
         if not isinstance(pid, tuple) or len(pid) < 5 or pid[0] != "storage":
@@ -313,12 +307,8 @@ class _RestrictedTorchUnpickler(pickle.Unpickler):
                 try:
                     raw = self._zip.read(member)
                 except KeyError as exc:
-                    raise ValueError(
-                        f"Missing storage blob '{member}' in PyTorch archive"
-                    ) from exc
-                arr = _decode_storage_bytes(
-                    raw, storage_type, little_endian=self._little_endian
-                )
+                    raise ValueError(f"Missing storage blob '{member}' in PyTorch archive") from exc
+                arr = _decode_storage_bytes(raw, storage_type, little_endian=self._little_endian)
                 expected_elems = int(num_elements)
                 if storage_type.name != "UntypedStorage" and arr.size < expected_elems:
                     raise ValueError(
@@ -471,9 +461,7 @@ def load_pytorch_state_dict(
     )
 
     if not isinstance(obj, Mapping):
-        raise ValueError(
-            f"Expected checkpoint root to be a mapping, got {type(obj).__name__}"
-        )
+        raise ValueError(f"Expected checkpoint root to be a mapping, got {type(obj).__name__}")
 
     if key is not None:
         if key not in obj:
@@ -492,9 +480,7 @@ def load_pytorch_state_dict(
             selected = obj
 
     if not isinstance(selected, Mapping):
-        raise ValueError(
-            f"Selected state_dict is not a mapping, got {type(selected).__name__}"
-        )
+        raise ValueError(f"Selected state_dict is not a mapping, got {type(selected).__name__}")
 
     state_dict: dict[str, np.ndarray] = {}
     for param_name, tensor in selected.items():

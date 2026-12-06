@@ -101,8 +101,10 @@ save_image(restored, "output.png")
 ## Verification & Parity Tests
 
 ```bash
+uv run ruff format --check src tests examples
 uv run ruff check src tests examples
-uv run pyright src
+uv run pyrefly check
+uv run pyright src examples
 XLA_PYTHON_CLIENT_PREALLOCATE=false uv run pytest -m "not parity" -v
 XLA_PYTHON_CLIENT_PREALLOCATE=false uv run --group reference pytest tests/parity/ -v
 ```

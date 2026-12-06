@@ -19,6 +19,7 @@ import jax
 import jax.numpy as jnp
 from flax import nnx
 from jax import export
+from jax.typing import DTypeLike
 
 from realesrgan_jax.models import RRDBNet, SRVGGNetCompact
 
@@ -218,7 +219,7 @@ def export_pjrt_bundle(
     *,
     tile_height: int = 256,
     tile_width: int = 256,
-    dtype: jnp.dtype | str | None = None,
+    dtype: DTypeLike | None = None,
     model_name: str = "custom",
 ) -> PjrtBundleMetadata:
     """Compile and serialize an SR model as a standalone PJRT AOT bundle.

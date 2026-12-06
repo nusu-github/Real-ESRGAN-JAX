@@ -3,14 +3,16 @@
 from __future__ import annotations
 
 from pathlib import Path
-from types import TracebackType
-from typing import Any, Self
+from typing import TYPE_CHECKING, Any, Self
 
 import grain
 import orbax.checkpoint as ocp
 
-from realesrgan_jax.training._config import CheckpointConfig
-from realesrgan_jax.training._state import TrainState
+if TYPE_CHECKING:
+    from types import TracebackType
+
+    from realesrgan_jax.training._config import CheckpointConfig
+    from realesrgan_jax.training._state import TrainState
 
 _META = "meta"
 _DATA_ITER = "data_iter"
@@ -40,9 +42,7 @@ class TrainingCheckpointer:
             enable_async_checkpointing=config.async_save,
             create=True,
         )
-        self._manager = ocp.CheckpointManager(
-            Path(config.directory).absolute(), options=options
-        )
+        self._manager = ocp.CheckpointManager(Path(config.directory).absolute(), options=options)
 
     @property
     def directory(self) -> Path:

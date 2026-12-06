@@ -33,15 +33,15 @@ torch = pytest.importorskip("torch")
 pytestmark = pytest.mark.parity
 
 
-def _nchw(x_nhwc: np.ndarray):  # noqa: ANN202
+def _nchw(x_nhwc: np.ndarray):
     return torch.from_numpy(np.ascontiguousarray(x_nhwc.transpose(0, 3, 1, 2)))
 
 
-def _nhwc(t) -> np.ndarray:  # noqa: ANN001
+def _nhwc(t) -> np.ndarray:
     return t.detach().cpu().numpy().transpose(0, 2, 3, 1)
 
 
-def _randomize_module_(module, scale: float = 0.05) -> None:  # noqa: ANN001
+def _randomize_module_(module, scale: float = 0.05) -> None:
     """Randomize floating weights and BatchNorm running stats so defaults cannot mask bugs."""
     gen = torch.Generator().manual_seed(2025)
     for _, param in module.named_parameters():
@@ -56,7 +56,7 @@ def _randomize_module_(module, scale: float = 0.05) -> None:  # noqa: ANN001
 
 
 @pytest.mark.parametrize("sft_half", [True, False])
-def test_gfpgan_v1_clean_parity(sft_half: bool, parity) -> None:  # noqa: ANN001
+def test_gfpgan_v1_clean_parity(sft_half: bool, parity) -> None:
     arch = ref("gfpgan.archs.gfpganv1_clean_arch")
     torch_model = arch.GFPGANv1Clean(
         out_size=64,
@@ -104,7 +104,7 @@ def test_gfpgan_v1_clean_parity(sft_half: bool, parity) -> None:  # noqa: ANN001
     ("backbone", "upstream_name"),
     [("mobilenet0.25", "mobile0.25"), ("resnet50", "resnet50")],
 )
-def test_retinaface_parity(backbone: str, upstream_name: str, parity) -> None:  # noqa: ANN001
+def test_retinaface_parity(backbone: str, upstream_name: str, parity) -> None:
     rf_mod = ref("facexlib.detection.retinaface")
     torch_model = rf_mod.RetinaFace(
         network_name=upstream_name, half=False, phase="test", device=torch.device("cpu")
@@ -127,7 +127,7 @@ def test_retinaface_parity(backbone: str, upstream_name: str, parity) -> None:  
     parity(f"RetinaFace {backbone} landm", np.asarray(act_landm), exp_landm.numpy(), relative=True)
 
 
-def test_parsenet_parity(parity) -> None:  # noqa: ANN001
+def test_parsenet_parity(parity) -> None:
     pn_mod = ref("facexlib.parsing.parsenet")
     torch_model = pn_mod.ParseNet(
         in_size=128,
@@ -170,7 +170,7 @@ def _load_resized_rgb(size: int) -> np.ndarray:
         return np.ascontiguousarray(np.asarray(resized, dtype=np.float32) / 255.0)
 
 
-def test_official_parsenet_parity(parity) -> None:  # noqa: ANN001
+def test_official_parsenet_parity(parity) -> None:
     ckpt_path = download_weights(PRETRAINED_FACE_MODELS["parsenet"], cache_dir=WEIGHTS_DIR)
 
     jax_model = ParseNet(ParseNetConfig(), rngs=nnx.Rngs(0))
@@ -201,7 +201,7 @@ def test_official_parsenet_parity(parity) -> None:  # noqa: ANN001
     parity("ParseNet official img", np.asarray(act_img), _nhwc(exp_img), atol=1e-3, relative=True)
 
 
-def test_official_retinaface_resnet50_parity(parity) -> None:  # noqa: ANN001
+def test_official_retinaface_resnet50_parity(parity) -> None:
     ckpt_path = download_weights(
         PRETRAINED_FACE_MODELS["retinaface_resnet50"], cache_dir=WEIGHTS_DIR
     )
@@ -240,7 +240,7 @@ def test_official_retinaface_resnet50_parity(parity) -> None:  # noqa: ANN001
     )
 
 
-def test_official_gfpgan_v14_parity(parity) -> None:  # noqa: ANN001
+def test_official_gfpgan_v14_parity(parity) -> None:
     ckpt_path = download_weights(PRETRAINED_FACE_MODELS["gfpgan_v1.4"], cache_dir=WEIGHTS_DIR)
 
     jax_model = GFPGANv1Clean(GFPGANConfig(), rngs=nnx.Rngs(0))

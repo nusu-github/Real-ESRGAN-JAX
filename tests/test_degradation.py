@@ -147,9 +147,7 @@ def test_gaussian_and_poisson_noise_statistics_and_vmap() -> None:
     assert abs(empirical_std - sigma / 255.0) < 0.01
 
     # Gray noise has identical perturbation across RGB channels
-    noisy_gray = add_gaussian_noise(
-        jax.random.key(2), img, sigma=20.0, gray_noise=True, clip=False
-    )
+    noisy_gray = add_gaussian_noise(jax.random.key(2), img, sigma=20.0, gray_noise=True, clip=False)
     delta_gray = noisy_gray - img
     np.testing.assert_allclose(
         np.asarray(delta_gray[..., 0]), np.asarray(delta_gray[..., 1]), atol=1e-7
@@ -164,9 +162,7 @@ def test_gaussian_and_poisson_noise_statistics_and_vmap() -> None:
     ramp_rgb = jnp.broadcast_to(ramp, (1, 1, 256, 3))
     dark_rich = jnp.concatenate([jnp.full((1, 64, 256, 3), 0.1), ramp_rgb], axis=1)
     bright_rich = jnp.concatenate([jnp.full((1, 64, 256, 3), 0.8), ramp_rgb], axis=1)
-    p_dark = (
-        add_poisson_noise(jax.random.key(3), dark_rich, scale=1.0, clip=False)[:, :64] - 0.1
-    )
+    p_dark = add_poisson_noise(jax.random.key(3), dark_rich, scale=1.0, clip=False)[:, :64] - 0.1
     p_bright = (
         add_poisson_noise(jax.random.key(4), bright_rich, scale=1.0, clip=False)[:, :64] - 0.8
     )
@@ -207,7 +203,8 @@ def test_diff_jpeg_quality_padding_jit_vmap_and_ste_gradients() -> None:
     assert out_low.shape == img.shape
     assert out_high.shape == img.shape
     assert bool(jnp.all(jnp.isfinite(out_max)))
-    assert float(jnp.min(out_low)) >= 0.0 and float(jnp.max(out_low)) <= 1.0
+    assert float(jnp.min(out_low)) >= 0.0
+    assert float(jnp.max(out_low)) <= 1.0
 
     # Higher quality preserves the image significantly better than lower quality
     mse_low = float(jnp.mean((out_low - img) ** 2))
@@ -281,9 +278,7 @@ def test_second_order_degrade_jit_vmap_and_invariants(scale: int) -> None:
         )
     jitted = jax.jit(second_order_degrade, static_argnames=("config",))
 
-    lq_a, gt_a, gt_usm_a = jitted(
-        jax.random.key(0), gt, kernel1, kernel2, sinc_kernel, config=cfg
-    )
+    lq_a, gt_a, gt_usm_a = jitted(jax.random.key(0), gt, kernel1, kernel2, sinc_kernel, config=cfg)
     lq_b, _, gt_usm_b = jitted(jax.random.key(0), gt, kernel1, kernel2, sinc_kernel, config=cfg)
     lq_c = jitted(jax.random.key(99), gt, kernel1, kernel2, sinc_kernel, config=cfg).lq
 
@@ -293,11 +288,11 @@ def test_second_order_degrade_jit_vmap_and_invariants(scale: int) -> None:
     np.testing.assert_array_equal(np.asarray(gt_a), np.asarray(gt))
     assert bool(jnp.all(jnp.isfinite(lq_a)))
     assert bool(jnp.all(jnp.isfinite(gt_usm_a)))
-    assert float(jnp.min(lq_a)) >= 0.0 and float(jnp.max(lq_a)) <= 1.0
+    assert float(jnp.min(lq_a)) >= 0.0
+    assert float(jnp.max(lq_a)) <= 1.0
     # Final LQ is rounded to 1/255 grid
-    np.testing.assert_allclose(
-        np.asarray(lq_a * 255.0), np.round(np.asarray(lq_a * 255.0)), atol=1e-5
-    )
+    scaled = np.asarray(lq_a * 255.0, dtype=np.float32)
+    np.testing.assert_allclose(scaled, np.rint(scaled), atol=1e-5)
     # Deterministic given same PRNGKey, distinct across different PRNGKeys
     np.testing.assert_array_equal(np.asarray(lq_a), np.asarray(lq_b))
     np.testing.assert_array_equal(np.asarray(gt_usm_a), np.asarray(gt_usm_b))
@@ -341,9 +336,10 @@ def test_second_order_degrade_shared_crop_window() -> None:
 
     # Locate the GT crop window inside the full GT and check that gt_usm and lq
     # were cropped with the same (scaled) window.
-    top = int(round(float(gt_crop[0, 0, 0, 0]) * 79.0))
-    left = int(round(float(gt_crop[0, 0, 0, 1]) * 79.0))
-    assert top % 4 == 0 and left % 4 == 0
+    top = round(float(gt_crop[0, 0, 0, 0]) * 79.0)
+    left = round(float(gt_crop[0, 0, 0, 1]) * 79.0)
+    assert top % 4 == 0
+    assert left % 4 == 0
     np.testing.assert_array_equal(
         np.asarray(gt_crop), np.asarray(gt[:, top : top + 48, left : left + 48])
     )

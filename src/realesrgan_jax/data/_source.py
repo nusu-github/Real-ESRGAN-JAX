@@ -2,12 +2,16 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 import numpy as np
-from numpy.typing import NDArray
 from PIL import Image
+
+if TYPE_CHECKING:
+    from collections.abc import Sequence
+
+    from numpy.typing import NDArray
 
 DEFAULT_IMAGE_EXTENSIONS: tuple[str, ...] = (
     ".png",
@@ -30,9 +34,7 @@ def _load_rgb_float32(path: Path) -> NDArray[np.float32]:
 
 def _scan_image_files(root: Path, extensions: Sequence[str]) -> list[Path]:
     ext_set = {ext.lower() for ext in extensions}
-    files = [
-        p for p in root.rglob("*") if p.is_file() and p.suffix.lower() in ext_set
-    ]
+    files = [p for p in root.rglob("*") if p.is_file() and p.suffix.lower() in ext_set]
     files.sort(key=lambda p: p.relative_to(root).as_posix())
     return files
 

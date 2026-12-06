@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+from typing import TYPE_CHECKING
+
 import jax
 import jax.numpy as jnp
 
-from realesrgan_jax.types import ImageHWC, ImageNHWC, Kernel2D
+if TYPE_CHECKING:
+    from realesrgan_jax.types import ImageHWC, ImageNHWC, Kernel2D
 
 
 def _filter2d_single(img: ImageHWC, kernel: Kernel2D) -> ImageHWC:

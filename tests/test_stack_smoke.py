@@ -93,12 +93,7 @@ def test_flax_nnx_and_optax_training_reduces_loss() -> None:
 
 def test_grain_and_orbax_composite_checkpoint_roundtrip(tmp_path: Path) -> None:
     def make_dataset() -> grain.IterDataset:
-        return (
-            grain.MapDataset.source(list(range(20)))
-            .seed(seed=42)
-            .shuffle()
-            .to_iter_dataset()
-        )
+        return grain.MapDataset.source(list(range(20))).seed(seed=42).shuffle().to_iter_dataset()
 
     ds_iter = iter(make_dataset())
     for _ in range(3):

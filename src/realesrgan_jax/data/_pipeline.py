@@ -3,12 +3,10 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import grain
 import numpy as np
-from numpy.typing import NDArray
 
 from realesrgan_jax.data._source import (
     DEFAULT_IMAGE_EXTENSIONS,
@@ -16,7 +14,13 @@ from realesrgan_jax.data._source import (
     PairedImageSource,
 )
 from realesrgan_jax.degradation import KernelConfig, generate_degradation_kernels
-from realesrgan_jax.types import ScaleFactor
+
+if TYPE_CHECKING:
+    from pathlib import Path
+
+    from numpy.typing import NDArray
+
+    from realesrgan_jax.types import ScaleFactor
 
 
 @dataclass(frozen=True)
@@ -111,12 +115,9 @@ class PairedDatasetConfig:
     include_paths: bool = False
 
     def __post_init__(self) -> None:
-        if self.gt_size is not None and (
-            self.gt_size <= 0 or self.gt_size % self.scale != 0
-        ):
+        if self.gt_size is not None and (self.gt_size <= 0 or self.gt_size % self.scale != 0):
             raise ValueError(
-                f"gt_size ({self.gt_size}) must be positive and divisible by "
-                f"scale ({self.scale})."
+                f"gt_size ({self.gt_size}) must be positive and divisible by scale ({self.scale})."
             )
         if self.batch_size <= 0:
             raise ValueError(f"batch_size must be positive, got {self.batch_size}.")
@@ -182,9 +183,7 @@ class _RealESRGANRandomTransform(grain.transforms.RandomMap):
         img_gt = _augment_hwc(img_gt, do_hflip=do_hflip, do_vflip=do_vflip, do_rot90=do_rot90)
         img_gt = _pad_or_crop_hwc(img_gt, self._crop_size, rng)
 
-        kernel1, kernel2, sinc_kernel = generate_degradation_kernels(
-            self._kernel_config, rng=rng
-        )
+        kernel1, kernel2, sinc_kernel = generate_degradation_kernels(self._kernel_config, rng=rng)
         out: dict[str, Any] = {
             "gt": img_gt,
             "kernel1": kernel1,

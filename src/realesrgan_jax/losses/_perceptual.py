@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping
 from enum import StrEnum
-from typing import Literal
+from typing import TYPE_CHECKING, Literal
 
 import jax
 import jax.numpy as jnp
+
+if TYPE_CHECKING:
+    from collections.abc import Mapping
 
 
 class PerceptualCriterion(StrEnum):
@@ -74,9 +76,7 @@ def perceptual_loss(
     crit = PerceptualCriterion(criterion)
     first_key = next(iter(layer_weights))
     if first_key not in pred_features or first_key not in target_features:
-        raise KeyError(
-            f"Layer {first_key!r} missing from pred_features or target_features."
-        )
+        raise KeyError(f"Layer {first_key!r} missing from pred_features or target_features.")
     dtype = pred_features[first_key].dtype
     zero = jnp.asarray(0.0, dtype=dtype)
 

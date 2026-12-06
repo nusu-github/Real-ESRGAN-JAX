@@ -95,7 +95,7 @@ def test_align_crop_and_paste_back_image_roundtrip() -> None:
 
     # Check pixels strictly inside the mapped interior box
     center_px = apply_affine_points(np.array([[64.0, 64.0]]), inv_affine)[0]
-    cx, cy = int(round(center_px[0])), int(round(center_px[1]))
+    cx, cy = round(center_px[0]), round(center_px[1])
     patch_pasted = pasted[cy - 15 : cy + 15, cx - 15 : cx + 15].astype(np.float32)
     patch_orig = img[cy - 15 : cy + 15, cx - 15 : cx + 15].astype(np.float32)
     mae = float(np.mean(np.abs(patch_pasted - patch_orig)))

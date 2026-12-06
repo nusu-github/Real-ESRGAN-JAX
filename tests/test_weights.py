@@ -8,8 +8,7 @@ import os
 import pickle
 import struct
 import zipfile
-from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import jax
 import jax.numpy as jnp
@@ -41,6 +40,10 @@ from realesrgan_jax.weights import (
     load_vgg19_weights,
     save_nnx_safetensors,
 )
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
+    from pathlib import Path
 
 # ---------------------------------------------------------------------------
 # Pure-Python synthetic PyTorch checkpoint writers (ZIP and legacy formats)
@@ -139,6 +142,8 @@ def _write_pytorch_zip_pth(
     buf = io.BytesIO()
 
     class _TorchZipPickler(pickle._Pickler):  # type: ignore[attr-defined]
+        save_global: Callable[[Any, str | None], None]
+
         def persistent_id(self, obj: Any) -> Any:
             if isinstance(obj, _StorageToken):
                 # Use a callable class proxy so Pickler emits GLOBAL torch.<StorageName>
@@ -173,7 +178,7 @@ def _write_pytorch_zip_pth(
             return
         orig_save_global(obj, name)
 
-    pickler.save_global = _save_global  # type: ignore[method-assign]
+    pickler.save_global = _save_global
     pickler.dump(wrapped)
 
     with zipfile.ZipFile(path, "w") as zf:
@@ -222,6 +227,8 @@ def _write_pytorch_legacy_pth(path: Path, tensors: dict[str, np.ndarray]) -> Non
         pickle.dump({"protocol_version": 1001, "little_endian": True}, f, protocol=2)
 
         class _LegacyPickler(pickle._Pickler):  # type: ignore[attr-defined]
+            save_global: Callable[[Any, str | None], None]
+
             def persistent_id(self, obj: Any) -> Any:
                 if isinstance(obj, _LegacyToken):
                     return ("storage", float_storage_cls, obj.key, "cpu", obj.numel, None)
@@ -243,7 +250,7 @@ def _write_pytorch_legacy_pth(path: Path, tensors: dict[str, np.ndarray]) -> Non
                 return
             orig_sg(obj, name)
 
-        p.save_global = _sg  # type: ignore[method-assign]
+        p.save_global = _sg
         p.dump(wrapped)
         pickle.dump(storage_keys, f, protocol=2)
         for numel, raw in storage_blobs:
@@ -258,7 +265,7 @@ def _numpy_conv2d_nchw_pad1(
     stride: int = 1,
 ) -> np.ndarray:
     """Reference NumPy 2D convolution using PyTorch (O, I, kH, kW) layout with padding=1."""
-    b, h, w, c_in = x_nhwc.shape
+    b, h, w, _c_in = x_nhwc.shape
     c_out, _, kh, kw = weight_oihw.shape
     padded = np.pad(x_nhwc, ((0, 0), (1, 1), (1, 1), (0, 0)), mode="constant")
     out_h = (h + 2 - kh) // stride + 1
@@ -393,9 +400,7 @@ class TestPyTorchIOAndSafetensors:
         )
 
         # Mismatched architecture must fail strict loading.
-        wrong_dst = UNetDiscriminatorSN(
-            UNetDiscriminatorSNConfig(num_feat=16), rngs=nnx.Rngs(0)
-        )
+        wrong_dst = UNetDiscriminatorSN(UNetDiscriminatorSNConfig(num_feat=16), rngs=nnx.Rngs(0))
         with pytest.raises(ValueError, match="Shape mismatch"):
             load_nnx_safetensors(wrong_dst, st_path, strict=True)
 
@@ -424,9 +429,9 @@ class TestWeightConverters:
             in_ch_list = [4, 6, 8, 10, 12]
             out_ch_list = [2, 2, 2, 2, 4]
             for c_idx, (ic, oc) in enumerate(zip(in_ch_list, out_ch_list, strict=True), start=1):
-                sd[f"body.0.{rdb}.conv{c_idx}.weight"] = rng.standard_normal(
-                    (oc, ic, 3, 3)
-                ).astype(np.float32)
+                sd[f"body.0.{rdb}.conv{c_idx}.weight"] = rng.standard_normal((oc, ic, 3, 3)).astype(
+                    np.float32
+                )
                 sd[f"body.0.{rdb}.conv{c_idx}.bias"] = rng.standard_normal((oc,)).astype(np.float32)
 
         load_rrdbnet_weights(model, sd)

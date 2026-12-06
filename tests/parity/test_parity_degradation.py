@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import math
-from pathlib import Path
+from typing import TYPE_CHECKING, Literal
 
 import jax
 import jax.numpy as jnp
@@ -38,17 +38,20 @@ from realesrgan_jax.weights import load_vgg19_weights
 
 from ._torch_refs import ref, torch_state_dict_numpy
 
+if TYPE_CHECKING:
+    from pathlib import Path
+
 torch = pytest.importorskip("torch")
 F = torch.nn.functional
 
 pytestmark = pytest.mark.parity
 
 
-def _nchw(x_nhwc: np.ndarray):  # noqa: ANN202
+def _nchw(x_nhwc: np.ndarray):
     return torch.from_numpy(np.ascontiguousarray(x_nhwc.transpose(0, 3, 1, 2)))
 
 
-def _nhwc(t) -> np.ndarray:  # noqa: ANN001
+def _nhwc(t) -> np.ndarray:
     return t.detach().cpu().numpy().transpose(0, 2, 3, 1)
 
 
@@ -73,7 +76,7 @@ def _smooth_images(batch: int, height: int, width: int, seed: int) -> np.ndarray
 
 
 @pytest.mark.parametrize("isotropic", [True, False])
-def test_blur_kernel_generators_parity(isotropic: bool, parity) -> None:  # noqa: ANN001
+def test_blur_kernel_generators_parity(isotropic: bool, parity) -> None:
     deg = ref("basicsr.data.degradations")
     args = (15, 1.7, 3.2, 0.6)
     parity(
@@ -97,7 +100,7 @@ def test_blur_kernel_generators_parity(isotropic: bool, parity) -> None:  # noqa
 
 
 @pytest.mark.parametrize(("cutoff", "size", "pad_to"), [(math.pi / 3, 7, 21), (2.1, 13, 0)])
-def test_circular_lowpass_kernel_parity(cutoff: float, size: int, pad_to: int, parity) -> None:  # noqa: ANN001
+def test_circular_lowpass_kernel_parity(cutoff: float, size: int, pad_to: int, parity) -> None:
     deg = ref("basicsr.data.degradations")
     parity(
         f"circular_lowpass_kernel k={size}",
@@ -110,7 +113,7 @@ def test_circular_lowpass_kernel_parity(cutoff: float, size: int, pad_to: int, p
 # ------------------------------------------------------------- filtering
 
 
-def test_filter2d_parity(parity) -> None:  # noqa: ANN001
+def test_filter2d_parity(parity) -> None:
     util = ref("basicsr.utils.img_process_util")
     img = _smooth_images(3, 29, 35, seed=1)
     kernels = np.stack(
@@ -134,7 +137,7 @@ def test_filter2d_parity(parity) -> None:  # noqa: ANN001
     parity("filter2d shared kernel", actual_shared, expected_shared)
 
 
-def test_usm_sharpen_parity(parity) -> None:  # noqa: ANN001
+def test_usm_sharpen_parity(parity) -> None:
     util = ref("basicsr.utils.img_process_util")
     img = _smooth_images(2, 64, 72, seed=2)
     expected = _nhwc(util.USMSharp()(_nchw(img)))
@@ -142,7 +145,7 @@ def test_usm_sharpen_parity(parity) -> None:  # noqa: ANN001
 
 
 @pytest.mark.parametrize("mode", list(ResizeMode))
-def test_resize_image_parity(mode: ResizeMode, parity) -> None:  # noqa: ANN001
+def test_resize_image_parity(mode: ResizeMode, parity) -> None:
     img = _smooth_images(2, 37, 53, seed=3)
     name = {
         ResizeMode.AREA: "area",
@@ -163,7 +166,7 @@ def test_resize_image_parity(mode: ResizeMode, parity) -> None:  # noqa: ANN001
 # ------------------------------------------------------------------- JPEG
 
 
-def test_diff_jpeg_parity(parity) -> None:  # noqa: ANN001
+def test_diff_jpeg_parity(parity) -> None:
     diffjpeg = ref("basicsr.utils.diffjpeg")
     img = _smooth_images(3, 45, 61, seed=4)  # not multiples of 16: exercises padding
     quality = np.array([25.0, 55.0, 90.0], dtype=np.float32)
@@ -192,7 +195,7 @@ def test_diff_jpeg_parity(parity) -> None:  # noqa: ANN001
 
 
 @pytest.mark.parametrize("gray", [False, True])
-def test_poisson_noise_variance_parity(gray: bool, parity) -> None:  # noqa: ANN001
+def test_poisson_noise_variance_parity(gray: bool, parity) -> None:
     deg = ref("basicsr.data.degradations")
     img = _smooth_images(2, 128, 128, seed=5)
     gray_flag = torch.full((2,), 1.0 if gray else 0.0)
@@ -215,7 +218,7 @@ def test_poisson_noise_variance_parity(gray: bool, parity) -> None:  # noqa: ANN
 # ----------------------------------------------------------------- losses
 
 
-def test_pixel_losses_parity(parity) -> None:  # noqa: ANN001
+def test_pixel_losses_parity(parity) -> None:
     basic = ref("basicsr.losses.basic_loss")
     rng = np.random.default_rng(6)
     pred = rng.normal(size=(2, 8, 9, 3)).astype(np.float32)
@@ -248,7 +251,7 @@ def test_pixel_losses_parity(parity) -> None:  # noqa: ANN001
 
 
 @pytest.mark.parametrize("loss_type", list(GANLossType))
-def test_gan_loss_parity(loss_type: GANLossType, parity) -> None:  # noqa: ANN001
+def test_gan_loss_parity(loss_type: GANLossType, parity) -> None:
     gan = ref("basicsr.losses.gan_loss")
     logits = np.random.default_rng(7).normal(size=(2, 16, 16, 1)).astype(np.float32)
     torch_loss = gan.GANLoss(
@@ -269,7 +272,9 @@ def test_gan_loss_parity(loss_type: GANLossType, parity) -> None:  # noqa: ANN00
 
 
 @pytest.mark.parametrize("criterion", ["l1", "l2", "fro"])
-def test_perceptual_loss_parity(criterion: str, tmp_path: Path, parity, monkeypatch) -> None:  # noqa: ANN001
+def test_perceptual_loss_parity(
+    criterion: Literal["l1", "l2", "fro"], tmp_path: Path, parity, monkeypatch
+) -> None:
     torchvision = pytest.importorskip("torchvision")
     vgg_arch = ref("basicsr.archs.vgg_arch")
     basic = ref("basicsr.losses.basic_loss")
@@ -309,7 +314,7 @@ def test_perceptual_loss_parity(criterion: str, tmp_path: Path, parity, monkeypa
 
 
 @pytest.mark.parametrize(("crop_border", "test_y"), [(0, False), (4, True)])
-def test_psnr_ssim_parity(crop_border: int, test_y: bool, parity) -> None:  # noqa: ANN001
+def test_psnr_ssim_parity(crop_border: int, test_y: bool, parity) -> None:
     metrics = ref("basicsr.metrics.psnr_ssim")
     clean = _smooth_images(2, 48, 56, seed=10)
     noisy = np.clip(clean + np.random.default_rng(11).normal(0, 0.04, clean.shape), 0, 1)

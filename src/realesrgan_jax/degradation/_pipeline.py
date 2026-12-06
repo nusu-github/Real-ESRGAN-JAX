@@ -3,9 +3,8 @@
 from __future__ import annotations
 
 import math
-from collections.abc import Callable, Sequence
 from dataclasses import dataclass
-from typing import NamedTuple
+from typing import TYPE_CHECKING, NamedTuple
 
 import jax
 import jax.numpy as jnp
@@ -20,7 +19,11 @@ from realesrgan_jax.degradation._resize import (
     interpolation_matrices,
 )
 from realesrgan_jax.degradation._usm import usm_sharpen
-from realesrgan_jax.types import ImageHWC, ImageNHWC, PRNGKey, ScaleFactor
+
+if TYPE_CHECKING:
+    from collections.abc import Callable, Sequence
+
+    from realesrgan_jax.types import ImageHWC, ImageNHWC, PRNGKey, ScaleFactor
 
 
 class DegradationOutput(NamedTuple):

@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from pathlib import Path
+from typing import TYPE_CHECKING
 
 import jax.numpy as jnp
 import numpy as np
@@ -35,6 +35,11 @@ from realesrgan_jax.weights import (
 
 from ._torch_refs import REFERENCES_DIR, REPO_ROOT, ref, torch_state_dict_numpy
 
+if TYPE_CHECKING:
+    from pathlib import Path
+
+    from realesrgan_jax.types import ScaleFactor
+
 WEIGHTS_DIR = REPO_ROOT / "weights"
 SAMPLE_IMAGE_PATH = REFERENCES_DIR / "Real-ESRGAN" / "inputs" / "0014.jpg"
 
@@ -43,15 +48,15 @@ torch = pytest.importorskip("torch")
 pytestmark = pytest.mark.parity
 
 
-def _nchw(x_nhwc: np.ndarray):  # noqa: ANN202
+def _nchw(x_nhwc: np.ndarray):
     return torch.from_numpy(np.ascontiguousarray(x_nhwc.transpose(0, 3, 1, 2)))
 
 
-def _nhwc(t) -> np.ndarray:  # noqa: ANN001
+def _nhwc(t) -> np.ndarray:
     return t.detach().cpu().numpy().transpose(0, 2, 3, 1)
 
 
-def _randomize_(module, scale: float = 0.1) -> None:  # noqa: ANN001
+def _randomize_(module, scale: float = 0.1) -> None:
     """Re-initialize every floating parameter so no default init hides a mapping bug."""
     gen = torch.Generator().manual_seed(1234)
     for p in module.parameters():
@@ -59,7 +64,7 @@ def _randomize_(module, scale: float = 0.1) -> None:  # noqa: ANN001
 
 
 @pytest.mark.parametrize("scale", [4, 2, 1])
-def test_rrdbnet_parity(scale: int, parity) -> None:  # noqa: ANN001
+def test_rrdbnet_parity(scale: ScaleFactor, parity) -> None:
     arch = ref("basicsr.archs.rrdbnet_arch")
     torch_model = arch.RRDBNet(3, 3, scale=scale, num_feat=16, num_block=2, num_grow_ch=8).eval()
     _randomize_(torch_model, 0.05)
@@ -79,7 +84,7 @@ def test_rrdbnet_parity(scale: int, parity) -> None:  # noqa: ANN001
     ("act_type", "upscale"),
     [("prelu", 4), ("prelu", 2), ("relu", 4), ("leakyrelu", 1)],
 )
-def test_srvgg_parity(act_type: str, upscale: int, parity) -> None:  # noqa: ANN001
+def test_srvgg_parity(act_type: str, upscale: ScaleFactor, parity) -> None:
     arch = ref("realesrgan.archs.srvgg_arch")
     torch_model = arch.SRVGGNetCompact(
         num_in_ch=3, num_out_ch=3, num_feat=16, num_conv=4, upscale=upscale, act_type=act_type
@@ -98,7 +103,7 @@ def test_srvgg_parity(act_type: str, upscale: int, parity) -> None:  # noqa: ANN
     parity(f"SRVGGNetCompact {act_type} x{upscale}", actual, expected)
 
 
-def test_unet_discriminator_sn_parity(parity) -> None:  # noqa: ANN001
+def test_unet_discriminator_sn_parity(parity) -> None:
     arch = ref("realesrgan.archs.discriminator_arch")
     torch_model = arch.UNetDiscriminatorSN(3, num_feat=16, skip_connection=True)
     _randomize_(torch_model, 0.2)
@@ -127,7 +132,7 @@ def test_unet_discriminator_sn_parity(parity) -> None:  # noqa: ANN001
     parity("UNetDiscriminatorSN eval after update", actual_after, expected_after)
 
 
-def test_vgg19_feature_extractor_parity(tmp_path: Path, parity, monkeypatch) -> None:  # noqa: ANN001
+def test_vgg19_feature_extractor_parity(tmp_path: Path, parity, monkeypatch) -> None:
     torchvision = pytest.importorskip("torchvision")
     vgg_arch = ref("basicsr.archs.vgg_arch")
 
@@ -161,7 +166,7 @@ def _load_sample_rgb_float(crop: int | None = None) -> np.ndarray:
     return np.ascontiguousarray(arr, dtype=np.float32)
 
 
-def test_official_realesrgan_x4plus_parity_and_tiling(parity) -> None:  # noqa: ANN001
+def test_official_realesrgan_x4plus_parity_and_tiling(parity) -> None:
     ckpt_path = download_weights("RealESRGAN_x4plus", cache_dir=WEIGHTS_DIR)
     spec = PRETRAINED_MODELS["RealESRGAN_x4plus"]
     assert isinstance(spec.config, RRDBNetConfig)
@@ -204,7 +209,7 @@ def test_official_realesrgan_x4plus_parity_and_tiling(parity) -> None:  # noqa: 
     assert ssim_tile > 0.98, f"Expected tiled vs non-tiled SSIM > 0.98, got {ssim_tile:.4f}"
 
 
-def test_official_realesr_general_x4v3_parity_and_tiling(parity) -> None:  # noqa: ANN001
+def test_official_realesr_general_x4v3_parity_and_tiling(parity) -> None:
     ckpt_path = download_weights("realesr-general-x4v3", cache_dir=WEIGHTS_DIR)
     spec = PRETRAINED_MODELS["realesr-general-x4v3"]
     assert isinstance(spec.config, SRVGGConfig)

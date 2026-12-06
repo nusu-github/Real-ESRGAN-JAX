@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+from typing import TYPE_CHECKING
+
 import jax
 import jax.numpy as jnp
 
-from realesrgan_jax.types import PRNGKey
+if TYPE_CHECKING:
+    from realesrgan_jax.types import PRNGKey
 
 _RGB_TO_GRAY_WEIGHTS = (0.2989, 0.5870, 0.1140)
 
@@ -56,7 +59,7 @@ def generate_gaussian_noise(
     gray_mask = _broadcast_param(gray_noise, img)
 
     noise_color = jax.random.normal(key_color, img.shape, dtype=img.dtype) * sigma_b
-    noise_gray = jax.random.normal(key_gray, img.shape[:-1] + (1,), dtype=img.dtype) * sigma_b
+    noise_gray = jax.random.normal(key_gray, (*img.shape[:-1], 1), dtype=img.dtype) * sigma_b
     return noise_color * (1.0 - gray_mask) + noise_gray * gray_mask
 
 

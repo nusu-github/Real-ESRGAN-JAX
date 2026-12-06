@@ -2,9 +2,8 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping
 from dataclasses import dataclass
-from typing import Any, ClassVar, Self
+from typing import TYPE_CHECKING, Any, ClassVar, Self
 
 import jax.numpy as jnp
 from flax import nnx
@@ -17,12 +16,16 @@ from realesrgan_jax.models import (
     UNetDiscriminatorSN,
     VGG19FeatureExtractor,
 )
-from realesrgan_jax.training._config import (
-    GeneratorConfig,
-    RealESRGANTrainConfig,
-    RealESRNetTrainConfig,
-)
 from realesrgan_jax.training._ema import init_ema_state
+
+if TYPE_CHECKING:
+    from collections.abc import Mapping
+
+    from realesrgan_jax.training._config import (
+        GeneratorConfig,
+        RealESRGANTrainConfig,
+        RealESRNetTrainConfig,
+    )
 
 
 def build_generator(config: GeneratorConfig, *, rngs: nnx.Rngs) -> RRDBNet | SRVGGNetCompact:

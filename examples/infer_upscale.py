@@ -64,12 +64,15 @@ def main() -> None:
     ckpt_path = download_weights(args.model)
     state_dict = load_pytorch_state_dict(ckpt_path)
 
+    model: RRDBNet | SRVGGNetCompact
     if isinstance(cfg, RRDBNetConfig):
-        model: RRDBNet | SRVGGNetCompact = RRDBNet(cfg, rngs=rngs)
-        load_rrdbnet_weights(model, state_dict)
+        rrdb = RRDBNet(cfg, rngs=rngs)
+        load_rrdbnet_weights(rrdb, state_dict)
+        model = rrdb
     else:
-        model = SRVGGNetCompact(cfg, rngs=rngs)
-        load_srvgg_weights(model, state_dict)
+        srvgg = SRVGGNetCompact(cfg, rngs=rngs)
+        load_srvgg_weights(srvgg, state_dict)
+        model = srvgg
 
     outscale = float(args.outscale) if args.outscale is not None else float(spec.scale)
     face_enhancer = (

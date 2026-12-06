@@ -118,9 +118,7 @@ def test_perceptual_loss_criteria_style_and_target_stop_gradient() -> None:
 
     # All criteria produce positive finite losses and proper zero masking
     for crit in PerceptualCriterion:
-        p_loss, s_loss = jax.jit(
-            perceptual_loss, static_argnames=("criterion",)
-        )(
+        p_loss, s_loss = jax.jit(perceptual_loss, static_argnames=("criterion",))(
             pred_feats,
             target_feats,
             weights,
@@ -128,8 +126,10 @@ def test_perceptual_loss_criteria_style_and_target_stop_gradient() -> None:
             perceptual_weight=1.0,
             style_weight=2.0,
         )
-        assert float(p_loss) > 0.0 and np.isfinite(float(p_loss))
-        assert float(s_loss) > 0.0 and np.isfinite(float(s_loss))
+        assert float(p_loss) > 0.0
+        assert np.isfinite(float(p_loss))
+        assert float(s_loss) > 0.0
+        assert np.isfinite(float(s_loss))
 
     p_only, s_disabled = perceptual_loss(
         pred_feats, target_feats, weights, perceptual_weight=1.0, style_weight=0.0
@@ -194,9 +194,7 @@ def test_psnr_and_ssim_accuracy_border_y_channel_and_uint8_parity() -> None:
     assert bool(
         jnp.all(
             jnp.isinf(
-                calculate_psnr(
-                    jnp.asarray(img_f32), jnp.asarray(border_corrupted), crop_border=4
-                )
+                calculate_psnr(jnp.asarray(img_f32), jnp.asarray(border_corrupted), crop_border=4)
             )
         )
     )

@@ -35,6 +35,7 @@ dev = [
     "pytest>=8.0.0",
     "ruff>=0.8.0",
     "pyright>=1.1.390",
+    "pyrefly>=1.5.0",
 ]
 reference = [
     "torch>=2.6.0",
@@ -58,8 +59,34 @@ line-length = 100
 target-version = "py313"
 
 [tool.ruff.lint]
-select = ["E", "F", "I", "UP", "B", "SIM"]
-ignore = ["F722"]  # jaxtyping shape annotations use multi-token strings
+select = [
+    "E",
+    "F",
+    "W",
+    "I",
+    "UP",
+    "B",
+    "SIM",
+    "PERF",
+    "PIE",
+    "RUF",
+    "PT",
+    "N",
+    "C4",
+    "TC",
+]
+ignore = [
+    "F722",  # jaxtyping shape annotations use multi-token strings
+]
+
+[tool.ruff.lint.isort]
+known-first-party = ["realesrgan_jax"]
+
+[tool.ruff.format]
+quote-style = "double"
+indent-style = "space"
+line-ending = "lf"
+docstring-code-format = true
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
@@ -70,4 +97,10 @@ markers = [
 [tool.pyright]
 pythonVersion = "3.13"
 typeCheckingMode = "standard"
-include = ["src"]
+include = ["src", "examples"]
+
+[tool.pyrefly]
+project-includes = ["src", "tests", "examples"]
+search-path = ["src", "."]
+python-version = "3.13"
+python-platform = "linux"

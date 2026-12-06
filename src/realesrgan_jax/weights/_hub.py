@@ -5,15 +5,18 @@ from __future__ import annotations
 import os
 import tempfile
 import urllib.request
-from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from types import MappingProxyType
-from typing import Literal
+from typing import TYPE_CHECKING, Literal
 from urllib.parse import urlparse
 
 from realesrgan_jax.models import RRDBNetConfig, SRVGGConfig
-from realesrgan_jax.types import ScaleFactor
+
+if TYPE_CHECKING:
+    from collections.abc import Mapping
+
+    from realesrgan_jax.types import ScaleFactor
 
 _DEFAULT_CACHE_ENV = "REALESRGAN_JAX_CACHE_DIR"
 

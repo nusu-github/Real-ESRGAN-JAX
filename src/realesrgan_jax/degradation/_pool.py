@@ -3,12 +3,13 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import NamedTuple
+from typing import TYPE_CHECKING, NamedTuple
 
 import jax
 import jax.numpy as jnp
 
-from realesrgan_jax.types import ImageNHWC, PRNGKey
+if TYPE_CHECKING:
+    from realesrgan_jax.types import ImageNHWC, PRNGKey
 
 
 class PoolState(NamedTuple):
@@ -82,13 +83,9 @@ def update_pool(
     pool_size = state.queue_lq.shape[0]
     batch_size = lq.shape[0]
     if gt.shape[0] != batch_size:
-        raise ValueError(
-            f"Batch size mismatch between lq ({batch_size}) and gt ({gt.shape[0]})."
-        )
+        raise ValueError(f"Batch size mismatch between lq ({batch_size}) and gt ({gt.shape[0]}).")
     if pool_size % batch_size != 0:
-        raise ValueError(
-            f"pool_size ({pool_size}) must be divisible by batch_size ({batch_size})."
-        )
+        raise ValueError(f"pool_size ({pool_size}) must be divisible by batch_size ({batch_size}).")
     if lq.shape[1:] != state.queue_lq.shape[1:]:
         raise ValueError(
             f"lq sample shape {lq.shape[1:]} does not match pool shape {state.queue_lq.shape[1:]}."

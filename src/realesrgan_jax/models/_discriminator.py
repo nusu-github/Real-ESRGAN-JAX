@@ -43,9 +43,7 @@ class UNetDiscriminatorSNConfig:
         if self.num_feat < 1:
             raise ValueError(f"num_feat must be >= 1, got {self.num_feat}")
         if self.n_power_iterations < 1:
-            raise ValueError(
-                f"n_power_iterations must be >= 1, got {self.n_power_iterations}"
-            )
+            raise ValueError(f"n_power_iterations must be >= 1, got {self.n_power_iterations}")
         if self.eps <= 0:
             raise ValueError(f"eps must be > 0, got {self.eps}")
 

@@ -188,13 +188,12 @@ def align_and_crop_face(
     """
     if border_mode not in _BORDER_MODES:
         raise ValueError(
-            f"Unsupported border_mode: {border_mode!r}. "
-            f"Expected one of {tuple(_BORDER_MODES)}."
+            f"Unsupported border_mode: {border_mode!r}. Expected one of {tuple(_BORDER_MODES)}."
         )
     template = get_face_template(face_size=face_size, crop_ratio=crop_ratio)
     affine_matrix = estimate_similarity_transform(landmarks_5, template, method=method)
-    out_w = int(round(face_size * crop_ratio[1]))
-    out_h = int(round(face_size * crop_ratio[0]))
+    out_w = round(face_size * crop_ratio[1])
+    out_h = round(face_size * crop_ratio[0])
 
     cropped = cv2.warpAffine(
         image,
@@ -269,7 +268,7 @@ def build_square_soft_mask(
     mask = np.ones((face_hw[0], face_hw[1]), dtype=np.float32)
     inv_mask = cv2.warpAffine(mask, inverse_affine, (out_w, out_h))
 
-    erode_k = max(1, int(round(2 * upscale_factor)))
+    erode_k = max(1, round(2 * upscale_factor))
     inv_mask_erosion = cv2.erode(inv_mask, np.ones((erode_k, erode_k), dtype=np.uint8))
 
     total_face_area = float(np.sum(inv_mask_erosion))

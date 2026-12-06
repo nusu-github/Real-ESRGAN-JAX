@@ -43,9 +43,7 @@ def pixel_unshuffle(x: ImageNHWC, scale: int) -> ImageNHWC:
         return x
     b, hh, hw, c = x.shape
     if hh % scale != 0 or hw % scale != 0:
-        raise ValueError(
-            f"Spatial dimensions ({hh}, {hw}) must be divisible by scale={scale}"
-        )
+        raise ValueError(f"Spatial dimensions ({hh}, {hw}) must be divisible by scale={scale}")
     h = hh // scale
     w = hw // scale
     # (B, H, s_h, W, s_w, C) -> (B, H, W, C, s_h, s_w) -> (B, H, W, C * s_h * s_w)

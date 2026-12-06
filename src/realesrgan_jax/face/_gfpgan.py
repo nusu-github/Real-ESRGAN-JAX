@@ -57,9 +57,7 @@ class GFPGANConfig:
         if self.narrow <= 0.0:
             raise ValueError(f"narrow must be positive, got {self.narrow}.")
         if self.channel_multiplier <= 0:
-            raise ValueError(
-                f"channel_multiplier must be positive, got {self.channel_multiplier}."
-            )
+            raise ValueError(f"channel_multiplier must be positive, got {self.channel_multiplier}.")
 
 
 class StyleGAN2GeneratorCSFT(StyleGAN2GeneratorClean):

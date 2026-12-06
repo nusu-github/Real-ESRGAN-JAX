@@ -100,9 +100,7 @@ class SpectralNormConv(nnx.Module):
         """
         kernel = self.kernel[...]
         weight_mat = (
-            jnp.transpose(kernel, (3, 2, 0, 1))
-            .reshape(self.out_features, -1)
-            .astype(jnp.float32)
+            jnp.transpose(kernel, (3, 2, 0, 1)).reshape(self.out_features, -1).astype(jnp.float32)
         )
         u = jax.lax.stop_gradient(self.u[...].astype(jnp.float32))
         v = jax.lax.stop_gradient(self.v[...].astype(jnp.float32))

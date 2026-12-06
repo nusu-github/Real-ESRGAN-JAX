@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from pathlib import Path
+from typing import TYPE_CHECKING
 
 import grain
 import jax
@@ -20,6 +20,9 @@ from realesrgan_jax.data import (
     build_realesrgan_dataset,
 )
 from realesrgan_jax.degradation import DegradationConfig, KernelConfig, second_order_degrade
+
+if TYPE_CHECKING:
+    from pathlib import Path
 
 
 def _write_synthetic_images(
@@ -53,7 +56,8 @@ def test_image_directory_source_scan_and_meta_info(tmp_path: Path) -> None:
     assert isinstance(gt0, np.ndarray)
     assert gt0.shape == (40, 48, 3)
     assert gt0.dtype == np.float32
-    assert float(gt0.min()) >= 0.0 and float(gt0.max()) <= 1.0
+    assert float(gt0.min()) >= 0.0
+    assert float(gt0.max()) <= 1.0
     assert rec0["gt_path"] == str(paths[0])
 
     # Meta-info subset with trailing metadata tokens (Real-ESRGAN format)

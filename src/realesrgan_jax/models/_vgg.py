@@ -111,8 +111,7 @@ class VGG19Config:
         invalid = [name for name in self.layer_names if name not in valid]
         if invalid:
             raise ValueError(
-                f"Unknown VGG19 layer names: {invalid}. "
-                f"Valid names: {VGG19_LAYER_NAMES}"
+                f"Unknown VGG19 layer names: {invalid}. Valid names: {VGG19_LAYER_NAMES}"
             )
         if self.pooling_stride < 1:
             raise ValueError(f"pooling_stride must be >= 1, got {self.pooling_stride}")

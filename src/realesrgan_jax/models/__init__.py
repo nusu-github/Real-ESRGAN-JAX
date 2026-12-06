@@ -29,9 +29,10 @@ from realesrgan_jax.models._vgg import (
 )
 
 __all__ = [
+    "RRDB",
+    "VGG19_LAYER_NAMES",
     "ActivationType",
     "PReLU",
-    "RRDB",
     "RRDBNet",
     "RRDBNetConfig",
     "ResidualDenseBlock",
@@ -42,7 +43,6 @@ __all__ = [
     "UNetDiscriminatorSNConfig",
     "VGG19Config",
     "VGG19FeatureExtractor",
-    "VGG19_LAYER_NAMES",
     "pixel_shuffle",
     "pixel_unshuffle",
 ]

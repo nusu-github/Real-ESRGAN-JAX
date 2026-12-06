@@ -69,9 +69,7 @@ class FaceRestorerConfig:
         if self.upscale <= 0.0:
             raise ValueError(f"upscale must be positive, got {self.upscale}.")
         if not (0.0 <= self.default_weight <= 1.0):
-            raise ValueError(
-                f"default_weight must be in [0.0, 1.0], got {self.default_weight}."
-            )
+            raise ValueError(f"default_weight must be in [0.0, 1.0], got {self.default_weight}.")
         if self.only_center_face and self.only_keep_largest:
             raise ValueError("only_center_face and only_keep_largest cannot both be True.")
 
@@ -258,10 +256,7 @@ class FaceRestorer:
         if not self.config.use_parse or self.parser is None:
             return None
         parse_size = self.parser.config.in_size
-        if (
-            restored_face_rgb.shape[0] != parse_size
-            or restored_face_rgb.shape[1] != parse_size
-        ):
+        if restored_face_rgb.shape[0] != parse_size or restored_face_rgb.shape[1] != parse_size:
             parse_in = cv2.resize(
                 restored_face_rgb,
                 (parse_size, parse_size),
@@ -283,8 +278,8 @@ class FaceRestorer:
         background_rgb_uint8: np.ndarray | None,
     ) -> tuple[np.ndarray, float]:
         h, w = src_rgb.shape[:2]
-        h_up = int(round(h * self.config.upscale))
-        w_up = int(round(w * self.config.upscale))
+        h_up = round(h * self.config.upscale)
+        w_up = round(w * self.config.upscale)
 
         if background_rgb_uint8 is None:
             upscaled = cv2.resize(src_rgb, (w_up, h_up), interpolation=cv2.INTER_LANCZOS4)
@@ -339,9 +334,7 @@ class FaceRestorer:
             raise ValueError(f"weight must be in [0.0, 1.0], got {eff_weight}.")
 
         eff_aligned = self.config.has_aligned if has_aligned is None else has_aligned
-        eff_center = (
-            self.config.only_center_face if only_center_face is None else only_center_face
-        )
+        eff_center = self.config.only_center_face if only_center_face is None else only_center_face
 
         # Normalize input image channels to RGB uint8, preserving alpha if present
         alpha_channel: np.ndarray | None = None
@@ -361,8 +354,8 @@ class FaceRestorer:
             src_rgb = np.clip(np.rint(src_rgb), 0, 255).astype(np.uint8)
 
         if eff_aligned:
-            crop_w = int(round(self.config.face_size * self.config.crop_ratio[1]))
-            crop_h = int(round(self.config.face_size * self.config.crop_ratio[0]))
+            crop_w = round(self.config.face_size * self.config.crop_ratio[1])
+            crop_h = round(self.config.face_size * self.config.crop_ratio[0])
             cropped = (
                 src_rgb
                 if src_rgb.shape[:2] == (crop_h, crop_w)

@@ -47,9 +47,10 @@ from realesrgan_jax.face._weights import (
 )
 
 __all__ = [
+    "FFHQ_512_TEMPLATE",
+    "PRETRAINED_FACE_MODELS",
     "ConstantInput",
     "EqualLinear",
-    "FFHQ_512_TEMPLATE",
     "FaceRestorationResult",
     "FaceRestorer",
     "FaceRestorerConfig",
@@ -57,7 +58,6 @@ __all__ = [
     "GFPGANv1Clean",
     "ModulatedConv2d",
     "NormStyleCode",
-    "PRETRAINED_FACE_MODELS",
     "ParseNet",
     "ParseNetConfig",
     "PriorBox",

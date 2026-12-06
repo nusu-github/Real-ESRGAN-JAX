@@ -2,11 +2,10 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from typing import TYPE_CHECKING
 
 import jax.numpy as jnp
 import numpy as np
-from flax import nnx
 
 from realesrgan_jax.models import (
     VGG19_LAYER_NAMES,
@@ -17,13 +16,16 @@ from realesrgan_jax.models import (
     VGG19FeatureExtractor,
 )
 
+if TYPE_CHECKING:
+    from collections.abc import Mapping
+
+    from flax import nnx
+
 
 def _transpose_conv2d(weight: np.ndarray, key: str) -> np.ndarray:
     """Transpose PyTorch Conv2d weight ``(O, I, kH, kW)`` to JAX ``(kH, kW, I, O)``."""
     if weight.ndim != 4:
-        raise ValueError(
-            f"Expected 4D Conv2d kernel for '{key}', got shape {weight.shape}"
-        )
+        raise ValueError(f"Expected 4D Conv2d kernel for '{key}', got shape {weight.shape}")
     return np.transpose(weight, (2, 3, 1, 0))
 
 

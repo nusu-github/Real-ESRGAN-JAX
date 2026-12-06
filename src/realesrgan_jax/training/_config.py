@@ -5,7 +5,7 @@ from __future__ import annotations
 from collections.abc import Mapping
 from dataclasses import dataclass, field, fields
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import optax
 import yaml
@@ -20,7 +20,9 @@ from realesrgan_jax.models import (
     UNetDiscriminatorSNConfig,
     VGG19Config,
 )
-from realesrgan_jax.types import ScaleFactor
+
+if TYPE_CHECKING:
+    from realesrgan_jax.types import ScaleFactor
 
 type GeneratorConfig = RRDBNetConfig | SRVGGConfig
 type TrainConfig = RealESRNetTrainConfig | RealESRGANTrainConfig
@@ -57,9 +59,7 @@ class OptimizerConfig:
             raise ValueError(f"learning_rate must be > 0, got {self.learning_rate}")
         if self.weight_decay < 0:
             raise ValueError(f"weight_decay must be >= 0, got {self.weight_decay}")
-        if any(m <= 0 for m in self.milestones) or list(self.milestones) != sorted(
-            self.milestones
-        ):
+        if any(m <= 0 for m in self.milestones) or list(self.milestones) != sorted(self.milestones):
             raise ValueError(f"milestones must be positive and sorted, got {self.milestones}")
         if self.grad_clip_norm is not None and self.grad_clip_norm <= 0:
             raise ValueError(f"grad_clip_norm must be > 0, got {self.grad_clip_norm}")
@@ -366,9 +366,7 @@ class RealESRGANTrainConfig:
 # --------------------------------------------------------------------------- #
 
 _DEGRADATION_KEYS = tuple(
-    f.name
-    for f in fields(DegradationConfig)
-    if f.name not in {"scale", "gt_size"}
+    f.name for f in fields(DegradationConfig) if f.name not in {"scale", "gt_size"}
 )
 
 _KERNEL_KEY_MAP: dict[str, str] = {
