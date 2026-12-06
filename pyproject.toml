@@ -7,6 +7,7 @@ name = "realesrgan-jax"
 version = "0.1.0"
 description = "Real-ESRGAN, BasicSR core, GFPGAN, and facexlib implemented natively on the JAX AI Stack."
 readme = "README.md"
+license = "BSD-3-Clause"
 requires-python = ">=3.12"
 dependencies = [
     "jax[cuda13]>=0.12.0",
