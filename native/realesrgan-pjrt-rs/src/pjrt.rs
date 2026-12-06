@@ -784,8 +784,10 @@ impl PjrtClient {
         }
 
         Ok(PjrtExecutable {
-            client: Arc::clone(&self.inner),
-            raw: args.loaded_executable,
+            inner: Arc::new(ExecutableInner {
+                client: Arc::clone(&self.inner),
+                raw: args.loaded_executable,
+            }),
         })
     }
 
@@ -875,24 +877,17 @@ fn checked_element_count(dims: &[i64]) -> Result<usize, PjrtError> {
     Ok(total)
 }
 
-/// Loaded PJRT executable ready for synchronous single-input/single-output execution.
-pub struct PjrtExecutable {
+struct ExecutableInner {
     client: Arc<ClientInner>,
     raw: *mut PJRT_LoadedExecutable,
 }
 
-// SAFETY: `PJRT_LoadedExecutable` is safe to move across threads alongside `Arc<ClientInner>`.
-unsafe impl Send for PjrtExecutable {}
+// SAFETY: `PJRT_LoadedExecutable` is safe to move and share across threads alongside `Arc<ClientInner>`.
+unsafe impl Send for ExecutableInner {}
+// SAFETY: Concurrent execution of a loaded PJRT executable is thread-safe in OpenXLA PJRT.
+unsafe impl Sync for ExecutableInner {}
 
-impl fmt::Debug for PjrtExecutable {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("PjrtExecutable")
-            .field("raw", &self.raw)
-            .finish_non_exhaustive()
-    }
-}
-
-impl Drop for PjrtExecutable {
+impl Drop for ExecutableInner {
     fn drop(&mut self) {
         if self.raw.is_null() {
             return;
@@ -921,15 +916,79 @@ impl Drop for PjrtExecutable {
     }
 }
 
-impl PjrtExecutable {
-    /// Executes the loaded executable on a single device with one input buffer and
-    /// awaits completion, returning the single output [`PjrtBuffer`].
+/// Loaded PJRT executable ready for synchronous or asynchronous single-input/single-output execution.
+pub struct PjrtExecutable {
+    inner: Arc<ExecutableInner>,
+}
+
+impl fmt::Debug for PjrtExecutable {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PjrtExecutable")
+            .field("raw", &self.inner.raw)
+            .finish_non_exhaustive()
+    }
+}
+
+/// In-flight asynchronous PJRT execution handle.
+///
+/// Retains ownership of the input buffer and executable until execution completes.
+/// Dropping a `PendingExecution` without calling [`Self::await_output`] awaits and
+/// destroys the completion event before releasing device buffers.
+pub struct PendingExecution {
+    executable: Arc<ExecutableInner>,
+    // Kept alive until `complete_event` finishes so device reads remain valid.
+    _input: PjrtBuffer,
+    output: Option<PjrtBuffer>,
+    complete_event: *mut PJRT_Event,
+}
+
+// SAFETY: All owned PJRT handles are safe to move across threads alongside `Arc<ExecutableInner>`.
+unsafe impl Send for PendingExecution {}
+
+impl fmt::Debug for PendingExecution {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PendingExecution")
+            .field("pending", &(!self.complete_event.is_null()))
+            .finish_non_exhaustive()
+    }
+}
+
+impl Drop for PendingExecution {
+    fn drop(&mut self) {
+        if !self.complete_event.is_null() {
+            let event = std::mem::replace(&mut self.complete_event, ptr::null_mut());
+            let _ = self.executable.client.plugin.await_and_destroy_event(event);
+        }
+    }
+}
+
+impl PendingExecution {
+    /// Awaits completion of the in-flight execution and returns the output [`PjrtBuffer`].
     ///
     /// # Errors
     ///
-    /// Returns [`PjrtError`] if execution or device synchronization fails.
-    pub fn execute_single(&self, input: &PjrtBuffer) -> Result<PjrtBuffer, PjrtError> {
+    /// Returns [`PjrtError`] if awaiting device completion fails.
+    pub fn await_output(mut self) -> Result<PjrtBuffer, PjrtError> {
+        let event = std::mem::replace(&mut self.complete_event, ptr::null_mut());
+        self.executable
+            .client
+            .plugin
+            .await_and_destroy_event(event)?;
+        self.output.take().ok_or_else(|| {
+            PjrtError::IncompatibleAbi(
+                "PendingExecution missing output buffer after completion".to_owned(),
+            )
+        })
+    }
+}
+
+impl PjrtExecutable {
+    fn launch_single_raw(
+        &self,
+        input_raw: *mut PJRT_Buffer,
+    ) -> Result<(PjrtBuffer, *mut PJRT_Event), PjrtError> {
         let exec_fn = self
+            .inner
             .client
             .plugin
             .api()
@@ -953,7 +1012,7 @@ impl PjrtExecutable {
             incarnation_ids: ptr::null_mut(),
         };
 
-        let device_inputs: [*mut PJRT_Buffer; 1] = [input.raw];
+        let device_inputs: [*mut PJRT_Buffer; 1] = [input_raw];
         let argument_lists: [*const *mut PJRT_Buffer; 1] = [device_inputs.as_ptr()];
 
         let mut device_outputs: [*mut PJRT_Buffer; 1] = [ptr::null_mut()];
@@ -964,7 +1023,7 @@ impl PjrtExecutable {
         let mut args = PJRT_LoadedExecutable_Execute_Args {
             struct_size: PJRT_LoadedExecutable_Execute_Args_STRUCT_SIZE,
             extension_start: ptr::null_mut(),
-            executable: self.raw,
+            executable: self.inner.raw,
             options: &raw mut options,
             argument_lists: argument_lists.as_ptr(),
             num_devices: 1,
@@ -977,14 +1036,27 @@ impl PjrtExecutable {
         // SAFETY: All pointer arrays have length matching `num_devices = 1`, `num_args = 1`,
         // and `options` stays alive for the duration of `PJRT_LoadedExecutable_Execute`.
         let err = unsafe { exec_fn(&raw mut args) };
-        self.client.plugin.check_error(err)?;
-
-        let event_res = self
-            .client
-            .plugin
-            .await_and_destroy_event(complete_events[0]);
+        if let Err(e) = self.inner.client.plugin.check_error(err) {
+            let _ = self
+                .inner
+                .client
+                .plugin
+                .await_and_destroy_event(complete_events[0]);
+            if !device_outputs[0].is_null() {
+                drop(PjrtBuffer {
+                    client: Arc::clone(&self.inner.client),
+                    raw: device_outputs[0],
+                });
+            }
+            return Err(e);
+        }
 
         if device_outputs[0].is_null() {
+            let event_res = self
+                .inner
+                .client
+                .plugin
+                .await_and_destroy_event(complete_events[0]);
             event_res?;
             return Err(PjrtError::IncompatibleAbi(
                 "PJRT_LoadedExecutable_Execute produced null output buffer".to_owned(),
@@ -992,11 +1064,41 @@ impl PjrtExecutable {
         }
 
         let output = PjrtBuffer {
-            client: Arc::clone(&self.client),
+            client: Arc::clone(&self.inner.client),
             raw: device_outputs[0],
         };
-        event_res?;
+        Ok((output, complete_events[0]))
+    }
+
+    /// Executes the loaded executable on a single device with one input buffer and
+    /// awaits completion, returning the single output [`PjrtBuffer`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PjrtError`] if execution or device synchronization fails.
+    pub fn execute_single(&self, input: &PjrtBuffer) -> Result<PjrtBuffer, PjrtError> {
+        let (output, event) = self.launch_single_raw(input.raw)?;
+        self.inner.client.plugin.await_and_destroy_event(event)?;
         Ok(output)
+    }
+
+    /// Enqueues asynchronous execution on a single device with one owned input buffer,
+    /// returning a [`PendingExecution`] handle without blocking on GPU completion.
+    ///
+    /// This enables pipelining CPU preprocessing and host-to-device transfers for the
+    /// next tile alongside device execution of the current tile.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PjrtError`] if launching execution fails.
+    pub fn execute_single_async(&self, input: PjrtBuffer) -> Result<PendingExecution, PjrtError> {
+        let (output, complete_event) = self.launch_single_raw(input.raw)?;
+        Ok(PendingExecution {
+            executable: Arc::clone(&self.inner),
+            _input: input,
+            output: Some(output),
+            complete_event,
+        })
     }
 }
 
@@ -1066,12 +1168,7 @@ impl PjrtBuffer {
         })
     }
 
-    /// Returns the shape dimensions of this device buffer.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`PjrtError`] if `PJRT_Buffer_Dimensions` fails.
-    pub fn dimensions(&self) -> Result<Vec<i64>, PjrtError> {
+    fn dims_slice(&self) -> Result<&[i64], PjrtError> {
         let dims_fn = self
             .client
             .plugin
@@ -1089,19 +1186,58 @@ impl PjrtBuffer {
         let err = unsafe { dims_fn(&raw mut args) };
         self.client.plugin.check_error(err)?;
         if args.dims.is_null() || args.num_dims == 0 {
-            return Ok(Vec::new());
+            return Ok(&[]);
         }
-        // SAFETY: `dims` has the lifetime of `self.raw` and length `num_dims`.
-        let slice = unsafe { slice::from_raw_parts(args.dims, args.num_dims) };
-        Ok(slice.to_vec())
+        // SAFETY: `dims` has the lifetime of `self.raw` (tied to `&self`) and length `num_dims`.
+        Ok(unsafe { slice::from_raw_parts(args.dims, args.num_dims) })
     }
 
-    /// Copies the device buffer contents back to host memory in dense row-major layout.
+    /// Returns the shape dimensions of this device buffer.
     ///
     /// # Errors
     ///
-    /// Returns [`PjrtError`] if the size query or device-to-host transfer fails.
-    pub fn to_host_bytes(&self) -> Result<Vec<u8>, PjrtError> {
+    /// Returns [`PjrtError`] if `PJRT_Buffer_Dimensions` fails.
+    pub fn dimensions(&self) -> Result<Vec<i64>, PjrtError> {
+        Ok(self.dims_slice()?.to_vec())
+    }
+
+    /// Returns the dense row-major host byte size (`product(dims) * element_type.byte_size()`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PjrtError`] if querying the element type or dimensions fails, or if
+    /// the tensor dimensions are negative or overflow `usize`.
+    pub fn byte_size(&self) -> Result<usize, PjrtError> {
+        let dtype = self.element_type()?;
+        let dims = self.dims_slice()?;
+        let elems = checked_element_count(dims)?;
+        elems
+            .checked_mul(dtype.byte_size())
+            .ok_or_else(|| PjrtError::InvalidDimensions(dims.to_vec()))
+    }
+
+    /// Copies the device buffer contents directly into a caller-supplied host buffer
+    /// in dense row-major layout without heap allocation.
+    ///
+    /// Validates `dst.len()` against [`Self::byte_size`] before initiating the transfer,
+    /// avoiding an extra `dst = null` `PJRT_Buffer_ToHostBuffer` size query.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PjrtError::BufferSizeMismatch`] if `dst.len()` does not match the
+    /// expected dense byte size, or [`PjrtError`] if the device-to-host transfer fails.
+    pub fn to_host_into(&self, dst: &mut [u8]) -> Result<(), PjrtError> {
+        let expected_bytes = self.byte_size()?;
+        if dst.len() != expected_bytes {
+            return Err(PjrtError::BufferSizeMismatch {
+                expected: expected_bytes,
+                actual: dst.len(),
+            });
+        }
+        if expected_bytes == 0 {
+            return Ok(());
+        }
+
         let to_host_fn = self
             .client
             .plugin
@@ -1109,42 +1245,33 @@ impl PjrtBuffer {
             .PJRT_Buffer_ToHostBuffer
             .ok_or(PjrtError::MissingFunction("PJRT_Buffer_ToHostBuffer"))?;
 
-        // Step 1: Query required host buffer size by passing `dst = null`.
-        let mut size_args = PJRT_Buffer_ToHostBuffer_Args {
-            struct_size: PJRT_Buffer_ToHostBuffer_Args_STRUCT_SIZE,
-            extension_start: ptr::null_mut(),
-            src: self.raw,
-            host_layout: ptr::null_mut(),
-            dst: ptr::null_mut(),
-            dst_size: 0,
-            event: ptr::null_mut(),
-        };
-        // SAFETY: Passing `dst = null` is the documented PJRT query for `dst_size`.
-        let err = unsafe { to_host_fn(&raw mut size_args) };
-        self.client.plugin.check_error(err)?;
-        self.client
-            .plugin
-            .await_and_destroy_event(size_args.event)?;
-
-        // Step 2: Allocate destination buffer and perform the D2H copy.
-        let mut host = vec![0u8; size_args.dst_size];
         let mut copy_args = PJRT_Buffer_ToHostBuffer_Args {
             struct_size: PJRT_Buffer_ToHostBuffer_Args_STRUCT_SIZE,
             extension_start: ptr::null_mut(),
             src: self.raw,
             host_layout: ptr::null_mut(),
-            dst: host.as_mut_ptr().cast::<c_void>(),
-            dst_size: host.len(),
+            dst: dst.as_mut_ptr().cast::<c_void>(),
+            dst_size: dst.len(),
             event: ptr::null_mut(),
         };
-        // SAFETY: `host` is uniquely owned with `host.len() == dst_size` and stays alive
-        // until `copy_args.event` completes below.
+        // SAFETY: `dst` is uniquely borrowed with `dst.len() == expected_bytes` and
+        // stays alive until `copy_args.event` completes below.
         let err = unsafe { to_host_fn(&raw mut copy_args) };
         let copy_res = self.client.plugin.check_error(err);
         let event_res = self.client.plugin.await_and_destroy_event(copy_args.event);
         copy_res?;
         event_res?;
+        Ok(())
+    }
 
+    /// Copies the device buffer contents back to host memory in dense row-major layout.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PjrtError`] if the byte size query or device-to-host transfer fails.
+    pub fn to_host_bytes(&self) -> Result<Vec<u8>, PjrtError> {
+        let mut host = vec![0u8; self.byte_size()?];
+        self.to_host_into(&mut host)?;
         Ok(host)
     }
 }

@@ -3,6 +3,7 @@
 use std::fs;
 use std::path::Path;
 
+use half::slice::HalfFloatSliceExt;
 use half::{bf16, f16};
 use image::RgbImage;
 use thiserror::Error;
@@ -45,6 +46,15 @@ pub enum ImageIoError {
         dtype: Dtype,
         elem_size: usize,
         len: usize,
+    },
+
+    /// Caller-supplied destination buffer length did not match the expected size.
+    #[error("destination buffer length mismatch: expected {expected}, got {actual}")]
+    BufferLengthMismatch {
+        /// Expected destination slice length.
+        expected: usize,
+        /// Actual destination slice length provided.
+        actual: usize,
     },
 }
 
@@ -134,32 +144,125 @@ pub fn save_rgb_f32(img: &ImageF32, path: impl AsRef<Path>) -> Result<(), ImageI
     })
 }
 
+const SIMD_CHUNK: usize = 1024;
+
+/// Converts normalized `f32` values into native-endian bytes for `dtype`,
+/// writing directly into the caller-supplied `dst` buffer without allocating.
+///
+/// # Errors
+///
+/// Returns [`ImageIoError::BufferLengthMismatch`] if `dst.len() != src.len() * dtype.byte_size()`.
+pub fn f32_to_dtype_bytes_into(
+    src: &[f32],
+    dtype: Dtype,
+    dst: &mut [u8],
+) -> Result<(), ImageIoError> {
+    let expected = src.len() * dtype.byte_size();
+    if dst.len() != expected {
+        return Err(ImageIoError::BufferLengthMismatch {
+            expected,
+            actual: dst.len(),
+        });
+    }
+    match dtype {
+        Dtype::Float16 => {
+            let mut tmp = [f16::ZERO; SIMD_CHUNK];
+            for (src_chunk, dst_chunk) in src.chunks(SIMD_CHUNK).zip(dst.chunks_mut(SIMD_CHUNK * 2))
+            {
+                let halfs = &mut tmp[..src_chunk.len()];
+                halfs.convert_from_f32_slice(src_chunk);
+                for (&h, out) in halfs.iter().zip(dst_chunk.chunks_exact_mut(2)) {
+                    out.copy_from_slice(&h.to_ne_bytes());
+                }
+            }
+        }
+        Dtype::BFloat16 => {
+            let mut tmp = [bf16::ZERO; SIMD_CHUNK];
+            for (src_chunk, dst_chunk) in src.chunks(SIMD_CHUNK).zip(dst.chunks_mut(SIMD_CHUNK * 2))
+            {
+                let halfs = &mut tmp[..src_chunk.len()];
+                halfs.convert_from_f32_slice(src_chunk);
+                for (&h, out) in halfs.iter().zip(dst_chunk.chunks_exact_mut(2)) {
+                    out.copy_from_slice(&h.to_ne_bytes());
+                }
+            }
+        }
+        Dtype::Float32 => {
+            for (&v, chunk) in src.iter().zip(dst.chunks_exact_mut(4)) {
+                chunk.copy_from_slice(&v.to_ne_bytes());
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Converts normalized `f32` values into native-endian bytes for `dtype`.
 #[must_use]
 pub fn f32_to_dtype_bytes(src: &[f32], dtype: Dtype) -> Vec<u8> {
+    let mut out = vec![0u8; src.len() * dtype.byte_size()];
+    let _ = f32_to_dtype_bytes_into(src, dtype, &mut out);
+    out
+}
+
+/// Converts native-endian bytes of `dtype` back into `f32` values,
+/// writing directly into the caller-supplied `dst` buffer without allocating.
+///
+/// # Errors
+///
+/// Returns [`ImageIoError::UnalignedByteBuffer`] if `src.len()` is not divisible by
+/// `dtype.byte_size()`, or [`ImageIoError::BufferLengthMismatch`] if `dst.len()` does not
+/// match `src.len() / dtype.byte_size()`.
+pub fn dtype_bytes_to_f32_into(
+    src: &[u8],
+    dtype: Dtype,
+    dst: &mut [f32],
+) -> Result<(), ImageIoError> {
+    let elem_size = dtype.byte_size();
+    if src.len() % elem_size != 0 {
+        return Err(ImageIoError::UnalignedByteBuffer {
+            dtype,
+            elem_size,
+            len: src.len(),
+        });
+    }
+    let expected = src.len() / elem_size;
+    if dst.len() != expected {
+        return Err(ImageIoError::BufferLengthMismatch {
+            expected,
+            actual: dst.len(),
+        });
+    }
+
     match dtype {
         Dtype::Float16 => {
-            let mut out = Vec::with_capacity(src.len() * 2);
-            for &v in src {
-                out.extend_from_slice(&f16::from_f32(v).to_ne_bytes());
+            let mut tmp = [f16::ZERO; SIMD_CHUNK];
+            for (src_chunk, dst_chunk) in src.chunks(SIMD_CHUNK * 2).zip(dst.chunks_mut(SIMD_CHUNK))
+            {
+                let halfs = &mut tmp[..dst_chunk.len()];
+                for (bytes, h) in src_chunk.chunks_exact(2).zip(halfs.iter_mut()) {
+                    *h = f16::from_ne_bytes([bytes[0], bytes[1]]);
+                }
+                halfs.convert_to_f32_slice(dst_chunk);
             }
-            out
         }
         Dtype::BFloat16 => {
-            let mut out = Vec::with_capacity(src.len() * 2);
-            for &v in src {
-                out.extend_from_slice(&bf16::from_f32(v).to_ne_bytes());
+            let mut tmp = [bf16::ZERO; SIMD_CHUNK];
+            for (src_chunk, dst_chunk) in src.chunks(SIMD_CHUNK * 2).zip(dst.chunks_mut(SIMD_CHUNK))
+            {
+                let halfs = &mut tmp[..dst_chunk.len()];
+                for (bytes, h) in src_chunk.chunks_exact(2).zip(halfs.iter_mut()) {
+                    *h = bf16::from_ne_bytes([bytes[0], bytes[1]]);
+                }
+                halfs.convert_to_f32_slice(dst_chunk);
             }
-            out
         }
         Dtype::Float32 => {
-            let mut out = Vec::with_capacity(src.len() * 4);
-            for &v in src {
-                out.extend_from_slice(&v.to_ne_bytes());
+            for (chunk, out) in src.chunks_exact(4).zip(dst.iter_mut()) {
+                *out = f32::from_ne_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
             }
-            out
         }
     }
+    Ok(())
 }
 
 /// Converts native-endian bytes of `dtype` back into `f32` values.
@@ -177,19 +280,7 @@ pub fn dtype_bytes_to_f32(src: &[u8], dtype: Dtype) -> Result<Vec<f32>, ImageIoE
             len: src.len(),
         });
     }
-
-    match dtype {
-        Dtype::Float16 => Ok(src
-            .chunks_exact(2)
-            .map(|c| f16::from_ne_bytes([c[0], c[1]]).to_f32())
-            .collect()),
-        Dtype::BFloat16 => Ok(src
-            .chunks_exact(2)
-            .map(|c| bf16::from_ne_bytes([c[0], c[1]]).to_f32())
-            .collect()),
-        Dtype::Float32 => Ok(src
-            .chunks_exact(4)
-            .map(|c| f32::from_ne_bytes([c[0], c[1], c[2], c[3]]))
-            .collect()),
-    }
+    let mut out = vec![0.0_f32; src.len() / elem_size];
+    dtype_bytes_to_f32_into(src, dtype, &mut out)?;
+    Ok(out)
 }

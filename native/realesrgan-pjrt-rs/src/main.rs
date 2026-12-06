@@ -9,11 +9,13 @@ use thiserror::Error;
 
 use realesrgan_pjrt::bundle::{BundleError, PjrtBundle};
 use realesrgan_pjrt::image_io::{
-    ImageIoError, dtype_bytes_to_f32, f32_to_dtype_bytes, load_rgb_f32, save_rgb_f32,
+    ImageIoError, dtype_bytes_to_f32_into, f32_to_dtype_bytes, f32_to_dtype_bytes_into,
+    load_rgb_f32, save_rgb_f32,
 };
 use realesrgan_pjrt::pjrt::{ClientOptions, PjrtClient, PjrtError, PjrtExecutable, PjrtPlugin};
 use realesrgan_pjrt::tiling::{
-    ImageF32, TilingError, pad_for_inference, run_tiled_fixed, tile_grid, unpad_output,
+    ImageF32, TilingError, extract_tile_into, pad_for_inference, plan_tiles, stitch_tile_into,
+    tile_grid, unpad_output,
 };
 
 #[derive(Debug, Parser)]
@@ -101,23 +103,73 @@ fn resolve_plugin_path(explicit: Option<PathBuf>) -> Result<PathBuf, AppError> {
     ))
 }
 
-fn execute_tile(
+fn upscale_padded_pipelined(
     client: &PjrtClient,
     executable: &PjrtExecutable,
     bundle: &PjrtBundle,
-    tile: &ImageF32,
+    padded: &ImageF32,
+    tile_pad: usize,
 ) -> Result<ImageF32, AppError> {
     let meta = &bundle.metadata;
-    let in_bytes = f32_to_dtype_bytes(&tile.data, meta.dtype);
-    let in_dims = meta.input_dims_i64();
-    let in_buf = client.buffer_from_host_bytes(&in_bytes, meta.dtype.to_buffer_type(), &in_dims)?;
-    let out_buf = executable.execute_single(&in_buf)?;
-    let out_bytes = out_buf.to_host_bytes()?;
-    let out_f32 = dtype_bytes_to_f32(&out_bytes, meta.dtype)?;
+    let regions = plan_tiles(
+        padded.height,
+        padded.width,
+        meta.tile_height,
+        meta.tile_width,
+        tile_pad,
+    )?;
+
     let out_h = meta.output_shape[1];
     let out_w = meta.output_shape[2];
     let out_c = meta.output_shape[3];
-    Ok(ImageF32::new(out_h, out_w, out_c, out_f32)?)
+    let mut output = ImageF32::zeros(
+        padded.height * meta.scale,
+        padded.width * meta.scale,
+        padded.channels,
+    );
+    if regions.is_empty() {
+        return Ok(output);
+    }
+
+    let mut in_tile = ImageF32::zeros(meta.tile_height, meta.tile_width, meta.channels);
+    let mut in_bytes = vec![0u8; in_tile.data.len() * meta.dtype.byte_size()];
+    let mut out_tile = ImageF32::zeros(out_h, out_w, out_c);
+    let mut out_bytes = vec![0u8; out_tile.data.len() * meta.dtype.byte_size()];
+    let in_dims = meta.input_dims_i64();
+    let buf_type = meta.dtype.to_buffer_type();
+
+    // Launch the first tile asynchronously.
+    extract_tile_into(padded, &regions[0], &mut in_tile)?;
+    f32_to_dtype_bytes_into(&in_tile.data, meta.dtype, &mut in_bytes)?;
+    let first_in = client.buffer_from_host_bytes(&in_bytes, buf_type, &in_dims)?;
+    let mut pending = executable.execute_single_async(first_in)?;
+
+    // Overlap next tile extraction + H2D and previous tile D2H + stitching with GPU compute.
+    for idx in 1..regions.len() {
+        extract_tile_into(padded, &regions[idx], &mut in_tile)?;
+        f32_to_dtype_bytes_into(&in_tile.data, meta.dtype, &mut in_bytes)?;
+        let next_in = client.buffer_from_host_bytes(&in_bytes, buf_type, &in_dims)?;
+
+        let prev_out = pending.await_output()?;
+        pending = executable.execute_single_async(next_in)?;
+
+        prev_out.to_host_into(&mut out_bytes)?;
+        dtype_bytes_to_f32_into(&out_bytes, meta.dtype, &mut out_tile.data)?;
+        stitch_tile_into(&out_tile, &regions[idx - 1], meta.scale, &mut output)?;
+    }
+
+    // Drain the final tile.
+    let last_out = pending.await_output()?;
+    last_out.to_host_into(&mut out_bytes)?;
+    dtype_bytes_to_f32_into(&out_bytes, meta.dtype, &mut out_tile.data)?;
+    stitch_tile_into(
+        &out_tile,
+        &regions[regions.len() - 1],
+        meta.scale,
+        &mut output,
+    )?;
+
+    Ok(output)
 }
 
 fn run_benchmark(
@@ -131,23 +183,24 @@ fn run_benchmark(
     }
     let meta = &bundle.metadata;
     let in_elems = meta.tile_height * meta.tile_width * meta.channels;
+    let out_elems = meta.output_shape[1] * meta.output_shape[2] * meta.output_shape[3];
     let dummy_f32 = vec![0.5_f32; in_elems];
     let in_bytes = f32_to_dtype_bytes(&dummy_f32, meta.dtype);
+    let mut out_bytes = vec![0u8; out_elems * meta.dtype.byte_size()];
     let in_dims = meta.input_dims_i64();
+    let buf_type = meta.dtype.to_buffer_type();
 
-    // Warmup run (H2D + execute + D2H).
-    let warmup_in =
-        client.buffer_from_host_bytes(&in_bytes, meta.dtype.to_buffer_type(), &in_dims)?;
+    // Warmup run (H2D + execute + D2H into preallocated host buffer).
+    let warmup_in = client.buffer_from_host_bytes(&in_bytes, buf_type, &in_dims)?;
     let warmup_out = executable.execute_single(&warmup_in)?;
-    let _ = warmup_out.to_host_bytes()?;
+    warmup_out.to_host_into(&mut out_bytes)?;
 
     let mut tile_latencies: Vec<Duration> = Vec::with_capacity(iterations);
     for _ in 0..iterations {
         let t0 = Instant::now();
-        let in_buf =
-            client.buffer_from_host_bytes(&in_bytes, meta.dtype.to_buffer_type(), &in_dims)?;
+        let in_buf = client.buffer_from_host_bytes(&in_bytes, buf_type, &in_dims)?;
         let out_buf = executable.execute_single(&in_buf)?;
-        let _ = out_buf.to_host_bytes()?;
+        out_buf.to_host_into(&mut out_bytes)?;
         tile_latencies.push(t0.elapsed());
     }
 
@@ -215,14 +268,7 @@ fn upscale_image(
     let total_tiles = tiles_y * tiles_x;
 
     let t_infer = Instant::now();
-    let upscaled_padded = run_tiled_fixed(
-        &padded,
-        meta.scale,
-        meta.tile_height,
-        meta.tile_width,
-        tile_pad,
-        |tile| execute_tile(client, executable, bundle, tile),
-    )?;
+    let upscaled_padded = upscale_padded_pipelined(client, executable, bundle, &padded, tile_pad)?;
     let infer_s = t_infer.elapsed().as_secs_f64();
 
     let upscaled = unpad_output(&upscaled_padded, meta.scale, pad_info)?;
