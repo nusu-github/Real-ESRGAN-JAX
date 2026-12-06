@@ -3,13 +3,13 @@
 from __future__ import annotations
 
 import dataclasses
+import itertools
 import os
 import subprocess
 import sys
 import textwrap
-from collections.abc import Iterator
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import cv2
 import jax
@@ -21,7 +21,7 @@ from flax import nnx
 
 from realesrgan_jax.data import DatasetConfig, build_realesrgan_dataset
 from realesrgan_jax.degradation import DegradationConfig
-from realesrgan_jax.models import RRDBNetConfig, UNetDiscriminatorSNConfig
+from realesrgan_jax.models import RRDBNet, RRDBNetConfig, UNetDiscriminatorSNConfig
 from realesrgan_jax.training import (
     CheckpointConfig,
     EMAConfig,
@@ -40,11 +40,15 @@ from realesrgan_jax.training import (
     generator_loss,
     init_ema_state,
     load_train_config,
+    realesrgan_train_step,
     realesrnet_train_step,
     train_realesrgan,
     train_realesrnet,
     update_ema_state,
 )
+
+if TYPE_CHECKING:
+    from collections.abc import Iterator
 
 _REPO = Path(__file__).resolve().parents[1]
 _OPTIONS = _REPO / "_references" / "Real-ESRGAN" / "options"
@@ -117,7 +121,7 @@ class TestConfigs:
     def test_optimizer_multistep_schedule_and_l2_weight_decay(self) -> None:
         cfg = OptimizerConfig(learning_rate=1e-2, milestones=(3, 6), gamma=0.5, weight_decay=0.1)
         schedule = cfg.schedule()
-        lrs = [float(schedule(i)) for i in range(8)]
+        lrs = [float(jnp.asarray(schedule(i))) for i in range(8)]
         assert lrs[:3] == pytest.approx([1e-2] * 3)
         assert lrs[3:6] == pytest.approx([5e-3] * 3)
         assert lrs[6:] == pytest.approx([2.5e-3] * 2)
@@ -126,10 +130,14 @@ class TestConfigs:
         tx = cfg.build()
         params = {"w": jnp.ones((3,))}
         updates, _ = tx.update({"w": jnp.zeros((3,))}, tx.init(params), params)
+        assert isinstance(updates, dict)
+        assert isinstance(updates["w"], jax.Array)
         assert float(jnp.max(updates["w"])) < 0.0
 
         clipped = OptimizerConfig(learning_rate=1.0, grad_clip_norm=1e-3).build()
         upd, _ = clipped.update({"w": jnp.full((3,), 100.0)}, clipped.init(params), params)
+        assert isinstance(upd, dict)
+        assert isinstance(upd["w"], jax.Array)
         assert bool(jnp.all(jnp.isfinite(upd["w"])))
 
     def test_invalid_configs_are_rejected(self) -> None:
@@ -155,8 +163,10 @@ class TestConfigs:
         assert (net.net_g.num_block, net.scale, net.pool_size) == (23, 4, 180)
         assert net.degradation.gt_size == 256
         assert net.optim_g.schedule()(0) == pytest.approx(2e-4)
-        assert net.checkpoint is not None and net.checkpoint.save_interval_steps == 5000
-        assert isinstance(net.dataset, DatasetConfig) and net.dataset.batch_size == 12
+        assert net.checkpoint is not None
+        assert net.checkpoint.save_interval_steps == 5000
+        assert isinstance(net.dataset, DatasetConfig)
+        assert net.dataset.batch_size == 12
 
         gan = load_train_config(_OPTIONS / "train_realesrgan_x4plus.yml")
         assert isinstance(gan, RealESRGANTrainConfig)
@@ -166,7 +176,9 @@ class TestConfigs:
         assert gan.updates_generator(1)
 
         x2 = load_train_config(_OPTIONS / "train_realesrgan_x2plus.yml")
-        assert x2.scale == 2 and isinstance(x2.net_g, RRDBNetConfig) and x2.net_g.scale == 2
+        assert x2.scale == 2
+        assert isinstance(x2.net_g, RRDBNetConfig)
+        assert x2.net_g.scale == 2
 
         with pytest.raises(ValueError, match="model_type"):
             load_train_config({"model_type": "SRModel"})
@@ -189,7 +201,7 @@ class TestEMA:
             gaps.append(
                 sum(float(np.abs(e - t).sum()) for e, t in zip(_flat(ema), target, strict=True))
             )
-        assert all(b < a for a, b in zip(gaps, gaps[1:], strict=False))
+        assert all(b < a for a, b in itertools.pairwise(gaps))
 
         averaged = ema_model(model, ema)
         _assert_trees_equal(nnx.state(averaged, nnx.Param), ema)
@@ -216,6 +228,7 @@ class TestRealESRNet:
 
         assert all(np.isfinite(losses))
         assert np.mean(losses[-5:]) < 0.7 * np.mean(losses[:5])
+        assert state.pool is not None
         assert int(state.pool.ptr) == 4
 
     def test_validation_scores_identity_upsampler(self) -> None:
@@ -226,9 +239,11 @@ class TestRealESRNet:
         gt = np.random.default_rng(0).uniform(size=(2, 16, 16, 3)).astype(np.float32)
         flat_gt = np.repeat(np.repeat(gt[:, ::4, ::4], 4, axis=1), 4, axis=2)
         perfect = evaluate_sr_model(Nearest(), [{"lq": gt[:, ::4, ::4], "gt": flat_gt}])
-        assert perfect["psnr"] == float("inf") and perfect["ssim"] == pytest.approx(1.0)
+        assert perfect["psnr"] == float("inf")
+        assert perfect["ssim"] == pytest.approx(1.0)
         noisy = evaluate_sr_model(Nearest(), [{"lq": gt[:, ::4, ::4], "gt": gt}])
-        assert np.isfinite(noisy["psnr"]) and noisy["ssim"] < 1.0
+        assert np.isfinite(noisy["psnr"])
+        assert noisy["ssim"] < 1.0
 
 
 class TestRealESRGAN:
@@ -243,7 +258,9 @@ class TestRealESRGAN:
         (loss, terms), grads = nnx.value_and_grad(generator_loss, argnums=0, has_aux=True)(
             state.net_g, state.net_d, state.vgg, pair, _ESRGAN
         )
-        assert np.isfinite(float(loss)) and float(terms.l_gan) > 0 and float(terms.l_percep) > 0
+        assert np.isfinite(float(loss))
+        assert float(terms.l_gan) > 0
+        assert float(terms.l_percep) > 0
         g_leaves = _flat(grads)
         assert all(np.all(np.isfinite(g)) for g in g_leaves)
         assert any(np.abs(g).max() > 0 for g in g_leaves)
@@ -255,7 +272,8 @@ class TestRealESRGAN:
         (_, d_terms), d_grads = nnx.value_and_grad(discriminator_loss, has_aux=True)(
             state.net_d, gt, jax.lax.stop_gradient(terms.output), _ESRGAN
         )
-        assert np.isfinite(float(d_terms.l_real)) and np.isfinite(float(d_terms.l_fake))
+        assert np.isfinite(float(d_terms.l_real))
+        assert np.isfinite(float(d_terms.l_fake))
         assert any(np.abs(g).max() > 0 for g in _flat(d_grads))
         stats_after = _flat(nnx.state(state.net_d, nnx.BatchStat))
         assert any(not np.array_equal(a, b) for a, b in zip(stats_before, stats_after, strict=True))
@@ -279,13 +297,140 @@ class TestRealESRGAN:
         assert state.step == 3
         for record in result.history:
             assert all(np.isfinite(v) for v in record.values())
-            assert record["l_g_pix"] > 0 and record["l_g_percep"] > 0 and record["l_g_gan"] > 0
-            assert record["l_d_real"] > 0 and record["l_d_fake"] > 0
+            assert record["l_g_pix"] > 0
+            assert record["l_g_percep"] > 0
+            assert record["l_g_gan"] > 0
+            assert record["l_d_real"] > 0
+            assert record["l_d_fake"] > 0
         assert any(
             not np.array_equal(a, b)
             for a, b in zip(g_init, _flat(nnx.state(state.net_g, nnx.Param)), strict=True)
         )
-        assert state.pool is not None and int(state.pool.ptr) == 4
+        assert state.pool is not None
+        assert int(state.pool.ptr) == 4
+
+    def test_train_steps_donate_state_buffers_and_preserve_vgg(self) -> None:
+        deg = DegradationConfig(scale=4, gt_size=16, resize_scales=(1.0,), resize_scales2=(1.0,))
+        net_cfg = RealESRNetTrainConfig(
+            net_g=RRDBNetConfig(scale=4, num_feat=8, num_block=1, num_grow_ch=4),
+            degradation=deg,
+            optim_g=OptimizerConfig(learning_rate=1e-3),
+            ema=EMAConfig(decay=0.9),
+            high_order_degradation=False,
+            pool_size=4,
+            total_iter=10,
+        )
+        net_state = RealESRNetState.create(net_cfg, rngs=nnx.Rngs(0))
+        batch = {
+            "lq": jax.random.uniform(jax.random.PRNGKey(1), (2, 4, 4, 3), dtype=jnp.float32),
+            "gt": jax.random.uniform(jax.random.PRNGKey(2), (2, 16, 16, 3), dtype=jnp.float32),
+        }
+        key = jax.random.PRNGKey(3)
+
+        hlo_net = (
+            realesrnet_train_step.lower(
+                net_state.net_g,
+                net_state.opt_g,
+                net_state.ema,
+                net_state.pool,
+                batch,
+                key,
+                config=net_cfg,
+            )
+            .compile()
+            .as_text()
+        )
+        assert hlo_net is not None
+        assert "input_output_alias={" in hlo_net
+        assert hlo_net.count("may-alias") + hlo_net.count("must-alias") > 0
+
+        # Step 0 must succeed with both net_g and ema_state donated (distinct buffers).
+        net_state.ema, net_state.pool, m0 = realesrnet_train_step(
+            net_state.net_g,
+            net_state.opt_g,
+            net_state.ema,
+            net_state.pool,
+            batch,
+            key,
+            config=net_cfg,
+        )
+        net_state.ema, net_state.pool, m1 = realesrnet_train_step(
+            net_state.net_g,
+            net_state.opt_g,
+            net_state.ema,
+            net_state.pool,
+            batch,
+            key,
+            config=net_cfg,
+        )
+        assert np.isfinite(float(m0.l_pix))
+        assert np.isfinite(float(m1.l_pix))
+
+        gan_cfg = RealESRGANTrainConfig(
+            net_g=RRDBNetConfig(scale=4, num_feat=8, num_block=1, num_grow_ch=4),
+            net_d=UNetDiscriminatorSNConfig(num_feat=8),
+            degradation=deg,
+            optim_g=OptimizerConfig(learning_rate=1e-3),
+            optim_d=OptimizerConfig(learning_rate=1e-3),
+            ema=EMAConfig(decay=0.9),
+            perceptual=PerceptualLossConfig(layer_weights=(("conv1_2", 0.1),)),
+            high_order_degradation=False,
+            pool_size=4,
+            total_iter=10,
+        )
+        gan_state = RealESRGANState.create(gan_cfg, rngs=nnx.Rngs(0))
+        hlo_gan = (
+            realesrgan_train_step.lower(
+                gan_state.net_g,
+                gan_state.net_d,
+                gan_state.vgg,
+                gan_state.opt_g,
+                gan_state.opt_d,
+                gan_state.ema,
+                gan_state.pool,
+                batch,
+                key,
+                config=gan_cfg,
+                update_generator=True,
+            )
+            .compile()
+            .as_text()
+        )
+        assert hlo_gan is not None
+        assert "input_output_alias={" in hlo_gan
+        assert hlo_gan.count("may-alias") + hlo_gan.count("must-alias") > 0
+
+        # Both discriminator-only and joint updates succeed and keep vgg buffers live.
+        gan_state.ema, gan_state.pool, mg0 = realesrgan_train_step(
+            gan_state.net_g,
+            gan_state.net_d,
+            gan_state.vgg,
+            gan_state.opt_g,
+            gan_state.opt_d,
+            gan_state.ema,
+            gan_state.pool,
+            batch,
+            key,
+            config=gan_cfg,
+            update_generator=False,
+        )
+        gan_state.ema, gan_state.pool, mg1 = realesrgan_train_step(
+            gan_state.net_g,
+            gan_state.net_d,
+            gan_state.vgg,
+            gan_state.opt_g,
+            gan_state.opt_d,
+            gan_state.ema,
+            gan_state.pool,
+            batch,
+            key,
+            config=gan_cfg,
+            update_generator=True,
+        )
+        assert np.isfinite(float(mg0.l_d_real))
+        assert np.isfinite(float(mg1.l_g_pix))
+        assert all(not leaf.is_deleted() for leaf in jax.tree.leaves(nnx.state(gan_state.vgg)))
+        assert gan_state.vgg(batch["gt"])["conv1_2"].shape == (2, 16, 16, 64)
 
 
 class TestCheckpointResume:
@@ -371,6 +516,7 @@ class TestDataParallel:
             _ESRNET, _iterator(image_dir), rngs=nnx.Rngs(0), mesh=mesh, max_steps=1
         )
         assert np.isfinite(result.history[-1]["l_pix"])
+        assert isinstance(result.state.net_g, RRDBNet)
         kernel = result.state.net_g.conv_first.kernel[...]
         assert kernel.sharding.is_equivalent_to(mesh.replicated, kernel.ndim)
 
@@ -440,5 +586,7 @@ def test_optax_chain_matches_pytorch_adam_first_step() -> None:
     params = {"w": jnp.zeros((3,))}
     grads = {"w": jnp.array([2.0, -0.5, 1e-3])}
     updates, _ = tx.update(grads, tx.init(params), params)
+    assert isinstance(updates, dict)
+    assert isinstance(updates["w"], jax.Array)
     np.testing.assert_allclose(updates["w"], -0.1 * np.sign(grads["w"]), rtol=1e-3)
     assert isinstance(tx, optax.GradientTransformation)

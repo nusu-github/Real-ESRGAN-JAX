@@ -4,6 +4,7 @@ import io
 import math
 import pickle
 import zipfile
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -34,6 +35,7 @@ from realesrgan_jax.face import (
     load_retinaface_weights,
     nms_boxes,
 )
+from realesrgan_jax.face._stylegan2 import _bilinear_resize_nhwc
 from realesrgan_jax.weights import load_pytorch_state_dict
 
 # ---------------------------------------------------------------------------
@@ -78,6 +80,8 @@ def _write_synthetic_pytorch_zip_pth(path: Path, tensors: dict[str, np.ndarray])
             self.name = name
 
     class _DirectTorchPickler(pickle._Pickler):  # type: ignore[attr-defined]
+        write: Callable[[bytes], Any]
+
         def persistent_id(self, obj: Any) -> Any:
             if isinstance(obj, _StorageMarker):
                 stype, numel = storage_meta[obj.key]
@@ -103,7 +107,8 @@ def _write_synthetic_pytorch_zip_pth(path: Path, tensors: dict[str, np.ndarray])
                 self.save(args)
                 self.write(b"R")
                 return
-            super().save(obj, save_persistent_id=save_persistent_id)
+            base: Any = super()
+            base.save(obj, save_persistent_id=save_persistent_id)
 
     buf = io.BytesIO()
     _DirectTorchPickler(buf, protocol=2).dump(payload_dict)
@@ -138,7 +143,8 @@ def test_retinaface_forward_shapes_finiteness_and_jit(backbone: str) -> None:
     assert bool(jnp.all(jnp.isfinite(landm)))
 
     # Softmax probabilities in test phase sum to 1 and stay within [0, 1]
-    assert bool(jnp.all(conf >= 0.0)) and bool(jnp.all(conf <= 1.0))
+    assert bool(jnp.all(conf >= 0.0))
+    assert bool(jnp.all(conf <= 1.0))
     np.testing.assert_allclose(np.asarray(jnp.sum(conf, axis=-1)), 1.0, atol=1e-5)
 
     @nnx.jit
@@ -225,6 +231,57 @@ def test_parsenet_forward_jit_and_global_residual() -> None:
 # ---------------------------------------------------------------------------
 
 
+def test_bilinear_resize_fast_paths_match_jax_image_resize() -> None:
+    key = jax.random.key(90)
+
+    # 0.5x downsample on even spatial dimensions: exact match in float32.
+    x_even = jax.random.normal(key, (2, 16, 20, 8), dtype=jnp.float32)
+    ref_down = jax.image.resize(x_even, (2, 8, 10, 8), method="bilinear", antialias=False)
+    fast_down = _bilinear_resize_nhwc(x_even, 0.5)
+    assert fast_down.dtype == jnp.float32
+    assert fast_down.shape == ref_down.shape
+    np.testing.assert_array_equal(np.asarray(fast_down), np.asarray(ref_down))
+
+    # 2.0x upsample across regular, odd, and 1x1 edge-case dimensions.
+    for shape in ((2, 16, 20, 8), (1, 7, 9, 4), (1, 1, 1, 4)):
+        x = jax.random.normal(key, shape, dtype=jnp.float32)
+        b, h, w, c = shape
+        ref_up = jax.image.resize(x, (b, h * 2, w * 2, c), method="bilinear", antialias=False)
+        fast_up = _bilinear_resize_nhwc(x, 2.0)
+        assert fast_up.dtype == jnp.float32
+        assert fast_up.shape == ref_up.shape
+        max_diff = float(jnp.max(jnp.abs(fast_up - ref_up)))
+        assert max_diff <= 5e-7
+
+    # Float16 dtype is preserved and matches within fp16 rounding tolerance.
+    x_f16 = x_even.astype(jnp.float16)
+    down_f16 = _bilinear_resize_nhwc(x_f16, 0.5)
+    up_f16 = _bilinear_resize_nhwc(x_f16, 2.0)
+    assert down_f16.dtype == jnp.float16
+    assert up_f16.dtype == jnp.float16
+    np.testing.assert_allclose(
+        np.asarray(down_f16, dtype=np.float32),
+        np.asarray(jax.image.resize(x_f16, (2, 8, 10, 8), method="bilinear", antialias=False)),
+        atol=2e-3,
+    )
+    np.testing.assert_allclose(
+        np.asarray(up_f16, dtype=np.float32),
+        np.asarray(jax.image.resize(x_f16, (2, 32, 40, 8), method="bilinear", antialias=False)),
+        atol=3e-3,
+    )
+
+    # Fallback paths (odd dims for 0.5x and arbitrary scale) match jax.image.resize.
+    x_odd = jax.random.normal(key, (1, 7, 9, 4), dtype=jnp.float32)
+    ref_odd_down = jax.image.resize(x_odd, (1, 4, 4, 4), method="bilinear", antialias=False)
+    np.testing.assert_array_equal(
+        np.asarray(_bilinear_resize_nhwc(x_odd, 0.5)), np.asarray(ref_odd_down)
+    )
+    ref_other = jax.image.resize(x_even, (2, 24, 30, 8), method="bilinear", antialias=False)
+    np.testing.assert_array_equal(
+        np.asarray(_bilinear_resize_nhwc(x_even, 1.5)), np.asarray(ref_other)
+    )
+
+
 def test_equal_linear_scaling_and_fused_lrelu() -> None:
     layer = EqualLinear(
         8,
@@ -290,7 +347,8 @@ def test_stylegan2_generator_clean_deterministic_stochastic_and_jit() -> None:
     img_a, lat_a = gen([z1], randomize_noise=False, return_latents=True)
     img_b, _ = gen([z1], randomize_noise=False)
     assert img_a.shape == (2, 32, 32, 3)
-    assert lat_a is not None and lat_a.shape == (2, gen.num_latent, 32)
+    assert lat_a is not None
+    assert lat_a.shape == (2, gen.num_latent, 32)
     np.testing.assert_allclose(np.asarray(img_a), np.asarray(img_b), atol=1e-6)
 
     # Stochastic mode requires explicit key and varies across keys

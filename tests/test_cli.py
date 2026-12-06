@@ -42,6 +42,9 @@ def test_cli_parser_covers_all_subcommands_and_flags() -> None:
             "128",
             "--tile-pad",
             "8",
+            "--tile-batch-size",
+            "4",
+            "--no-cache",
             "--precision",
             "bfloat16",
             "--dni-weight",
@@ -55,6 +58,8 @@ def test_cli_parser_covers_all_subcommands_and_flags() -> None:
     )
     assert up.command == "upscale"
     assert up.tile == 128
+    assert up.tile_batch_size == 4
+    assert up.no_cache is True
     assert up.precision == "bfloat16"
     assert up.dni_weight == pytest.approx(0.4)
     assert up.face_enhance is True
@@ -128,6 +133,10 @@ def test_cli_parser_covers_all_subcommands_and_flags() -> None:
     assert ex_pjrt.height is None
     assert ex_pjrt.width is None
     assert ex_pjrt.precision is None
+    assert ex_pjrt.no_cache is False
+
+    top_no_cache = parser.parse_args(["--no-cache", "export", "-o", "out.stablehlo"])
+    assert top_no_cache.no_cache is True
 
 
 def test_cli_upscale_single_and_directory_roundtrip(
@@ -342,3 +351,53 @@ def test_cli_export_pjrt_bundle(tmp_path: Path, capsys: pytest.CaptureFixture[st
                 "--polymorphic",
             ]
         )
+
+
+def test_cli_upscale_tile_batch_size_and_cache_controls(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import realesrgan_jax.cli as cli_mod
+
+    ckpt = tmp_path / "tiny_srvgg.safetensors"
+    _save_tiny_srvgg_checkpoint(ckpt, scale=4)
+
+    img = np.random.default_rng(7).integers(0, 256, size=(20, 24, 3), dtype=np.uint8)
+    src_file = tmp_path / "in.png"
+    out_b1 = tmp_path / "out_b1.png"
+    out_b4 = tmp_path / "out_b4.png"
+    save_image(img, src_file)
+
+    cache_calls: list[int] = []
+    monkeypatch.setattr(cli_mod, "enable_compilation_cache", lambda: cache_calls.append(1))
+
+    base_args = [
+        "upscale",
+        "--input",
+        str(src_file),
+        "--model",
+        str(ckpt),
+        "--arch",
+        "srvgg",
+        "--scale",
+        "4",
+        "--num-feat",
+        "16",
+        "--num-conv",
+        "2",
+        "--tile",
+        "8",
+        "--tile-pad",
+        "2",
+    ]
+    assert main([*base_args, "--output", str(out_b1), "--tile-batch-size", "1", "--no-cache"]) == 0
+    assert len(cache_calls) == 0
+
+    monkeypatch.setenv("REALESRGAN_JAX_DISABLE_CACHE", "1")
+    assert main([*base_args, "--output", str(out_b4), "--tile-batch-size", "4"]) == 0
+    assert len(cache_calls) == 0
+
+    np.testing.assert_array_equal(load_image(out_b4), load_image(out_b1))
+
+    monkeypatch.delenv("REALESRGAN_JAX_DISABLE_CACHE", raising=False)
+    assert main([*base_args, "--output", str(out_b4), "--tile-batch-size", "4"]) == 0
+    assert len(cache_calls) == 1

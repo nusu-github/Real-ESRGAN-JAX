@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
-from typing import NamedTuple
+from typing import TYPE_CHECKING, NamedTuple
 
 import jax
 import jax.numpy as jnp
@@ -17,10 +17,12 @@ from realesrgan_jax.degradation import (
     usm_sharpen,
 )
 from realesrgan_jax.losses import gan_loss, l1_loss, perceptual_loss
-from realesrgan_jax.models import UNetDiscriminatorSN, VGG19FeatureExtractor
-from realesrgan_jax.training._config import RealESRGANTrainConfig, RealESRNetTrainConfig
 from realesrgan_jax.training._ema import update_ema_state
-from realesrgan_jax.types import ImageNHWC, PRNGKey
+
+if TYPE_CHECKING:
+    from realesrgan_jax.models import UNetDiscriminatorSN, VGG19FeatureExtractor
+    from realesrgan_jax.training._config import RealESRGANTrainConfig, RealESRNetTrainConfig
+    from realesrgan_jax.types import ImageNHWC, PRNGKey
 
 type Batch = Mapping[str, jax.Array]
 
@@ -267,9 +269,7 @@ def discriminator_loss(
         real_label_val=gan_cfg.real_label_val,
         fake_label_val=gan_cfg.fake_label_val,
     )
-    terms = DiscriminatorLossTerms(
-        l_real, l_fake, jnp.mean(real_logits), jnp.mean(fake_logits)
-    )
+    terms = DiscriminatorLossTerms(l_real, l_fake, jnp.mean(real_logits), jnp.mean(fake_logits))
     return l_real + l_fake, terms
 
 
@@ -279,7 +279,10 @@ def _maybe_update_ema(
     return None if ema_state is None else update_ema_state(ema_state, model, decay)
 
 
-@nnx.jit(static_argnames=("config",))
+@nnx.jit(
+    static_argnames=("config",),
+    donate_argnames=("net_g", "opt_g", "ema_state", "pool_state"),
+)
 def realesrnet_train_step(
     net_g: nnx.Module,
     opt_g: nnx.Optimizer,
@@ -298,16 +301,17 @@ def realesrnet_train_step(
     ``net_g`` in place, and advances the EMA.
 
     Args:
-        net_g: Generator, updated in place.
-        opt_g: Generator optimizer (``wrt=nnx.Param``), updated in place.
-        ema_state: Generator EMA state, or ``None`` when EMA is disabled.
-        pool_state: Training-pair pool state, or ``None`` when disabled.
+        net_g: Generator, updated and buffer-donated in place.
+        opt_g: Generator optimizer (``wrt=nnx.Param``), updated and buffer-donated in place.
+        ema_state: Generator EMA state (buffer-donated), or ``None`` when EMA is disabled.
+        pool_state: Training-pair pool state (buffer-donated), or ``None`` when disabled.
         batch: Data batch (see :func:`synthesize_training_pair`).
         key: PRNG key for this iteration.
         config: Static stage 1 configuration.
 
     Returns:
-        ``(ema_state, pool_state, metrics)`` after the update.
+        ``(ema_state, pool_state, metrics)`` after the update. Do not reuse prior
+        references to ``ema_state`` or ``pool_state`` after the step returns.
     """
     pair, pool_state = synthesize_training_pair(
         key,
@@ -329,7 +333,10 @@ def realesrnet_train_step(
     return ema_state, pool_state, RealESRNetMetrics(l_pix=l_pix)
 
 
-@nnx.jit(static_argnames=("config", "update_generator"))
+@nnx.jit(
+    static_argnames=("config", "update_generator"),
+    donate_argnames=("net_g", "net_d", "opt_g", "opt_d", "ema_state", "pool_state"),
+)
 def realesrgan_train_step(
     net_g: nnx.Module,
     net_d: UNetDiscriminatorSN,
@@ -357,13 +364,13 @@ def realesrgan_train_step(
     ``update_stats=True``. The EMA then advances.
 
     Args:
-        net_g: Generator, updated in place.
-        net_d: Discriminator, updated in place.
-        vgg: Frozen VGG19 feature extractor for the perceptual loss.
-        opt_g: Generator optimizer (``wrt=nnx.Param``).
-        opt_d: Discriminator optimizer (``wrt=nnx.Param``).
-        ema_state: Generator EMA state, or ``None`` when EMA is disabled.
-        pool_state: Training-pair pool state, or ``None`` when disabled.
+        net_g: Generator, updated and buffer-donated in place.
+        net_d: Discriminator, updated and buffer-donated in place.
+        vgg: Frozen VGG19 feature extractor for the perceptual loss (not donated).
+        opt_g: Generator optimizer (``wrt=nnx.Param``), buffer-donated in place.
+        opt_d: Discriminator optimizer (``wrt=nnx.Param``), buffer-donated in place.
+        ema_state: Generator EMA state (buffer-donated), or ``None`` when EMA is disabled.
+        pool_state: Training-pair pool state (buffer-donated), or ``None`` when disabled.
         batch: Data batch (see :func:`synthesize_training_pair`).
         key: PRNG key for this iteration.
         config: Static stage 2 configuration.
@@ -371,7 +378,8 @@ def realesrgan_train_step(
             :meth:`RealESRGANTrainConfig.updates_generator`.
 
     Returns:
-        ``(ema_state, pool_state, metrics)`` after the update.
+        ``(ema_state, pool_state, metrics)`` after the update. Do not reuse prior
+        references to ``ema_state`` or ``pool_state`` after the step returns.
     """
     pair, pool_state = synthesize_training_pair(
         key,

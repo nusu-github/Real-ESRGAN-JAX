@@ -40,10 +40,34 @@ def _stylegan_channel_map(channel_multiplier: int, narrow: float) -> dict[int, i
 
 
 def _bilinear_resize_nhwc(x: Array, scale_factor: float) -> Array:
-    """Bilinearly resize an NHWC tensor matching PyTorch ``align_corners=False``."""
+    """Bilinearly resize an NHWC tensor matching PyTorch ``align_corners=False``.
+
+    Uses exact fast paths for ``scale_factor == 0.5`` (even spatial dims) and
+    ``scale_factor == 2.0`` (separable 2-tap ``0.75 / 0.25`` edge-padded linear
+    interpolation), falling back to :func:`jax.image.resize` otherwise.
+    """
     b, h, w, c = x.shape
-    new_h = int(round(h * scale_factor))
-    new_w = int(round(w * scale_factor))
+    if scale_factor == 0.5 and h >= 2 and w >= 2 and h % 2 == 0 and w % 2 == 0:
+        return jnp.mean(x.reshape(b, h // 2, 2, w // 2, 2, c), axis=(2, 4))
+
+    if scale_factor == 2.0 and h >= 1 and w >= 1:
+        w_near = jnp.asarray(0.75, dtype=x.dtype)
+        w_far = jnp.asarray(0.25, dtype=x.dtype)
+
+        x_pad_h = jnp.pad(x, ((0, 0), (1, 1), (0, 0), (0, 0)), mode="edge")
+        x_near_h = w_near * x
+        even_h = x_near_h + w_far * x_pad_h[:, :-2, :, :]
+        odd_h = x_near_h + w_far * x_pad_h[:, 2:, :, :]
+        y = jnp.stack((even_h, odd_h), axis=2).reshape(b, h * 2, w, c)
+
+        y_pad_w = jnp.pad(y, ((0, 0), (0, 0), (1, 1), (0, 0)), mode="edge")
+        y_near_w = w_near * y
+        even_w = y_near_w + w_far * y_pad_w[:, :, :-2, :]
+        odd_w = y_near_w + w_far * y_pad_w[:, :, 2:, :]
+        return jnp.stack((even_w, odd_w), axis=3).reshape(b, h * 2, w * 2, c)
+
+    new_h = round(h * scale_factor)
+    new_w = round(w * scale_factor)
     return jax.image.resize(x, (b, new_h, new_w, c), method="bilinear", antialias=False)
 
 
@@ -329,9 +353,7 @@ class StyleGAN2GeneratorClean(nnx.Module):
         rngs: nnx.Rngs,
     ) -> None:
         if out_size < 8 or (out_size & (out_size - 1)) != 0 or out_size > 1024:
-            raise ValueError(
-                f"out_size must be a power of two between 8 and 1024, got {out_size}."
-            )
+            raise ValueError(f"out_size must be a power of two between 8 and 1024, got {out_size}.")
         self.out_size = out_size
         self.num_style_feat = num_style_feat
         self.num_mlp = num_mlp
@@ -474,17 +496,13 @@ class StyleGAN2GeneratorClean(nnx.Module):
             else:
                 inject_idx = inject_index
             latent1 = jnp.repeat(mapped_styles[0][:, None, :], inject_idx, axis=1)
-            latent2 = jnp.repeat(
-                mapped_styles[1][:, None, :], self.num_latent - inject_idx, axis=1
-            )
+            latent2 = jnp.repeat(mapped_styles[1][:, None, :], self.num_latent - inject_idx, axis=1)
             latent = jnp.concatenate([latent1, latent2], axis=1)
 
         noise_keys: list[PRNGKey | None] = [None] * self.num_layers
         if noise is not None:
             if len(noise) != self.num_layers:
-                raise ValueError(
-                    f"Expected {self.num_layers} noise tensors, got {len(noise)}."
-                )
+                raise ValueError(f"Expected {self.num_layers} noise tensors, got {len(noise)}.")
             noise_list: list[Array | None] = list(noise)
         elif randomize_noise:
             if key is None:

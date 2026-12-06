@@ -3,13 +3,16 @@
 from __future__ import annotations
 
 import math
-from collections.abc import Callable
 from dataclasses import dataclass
+from typing import TYPE_CHECKING
 
 import jax.numpy as jnp
 import numpy as np
 
-from realesrgan_jax.types import ImageNHWC, ScaleFactor
+if TYPE_CHECKING:
+    from collections.abc import Callable
+
+    from realesrgan_jax.types import ImageNHWC, ScaleFactor
 
 
 @dataclass(frozen=True, slots=True)
@@ -71,6 +74,32 @@ def pad_for_inference(
     return padded, PadInfo(pre_pad=pre_pad, mod_pad_h=mod_pad_h, mod_pad_w=mod_pad_w)
 
 
+def _unpad_bounds(
+    height: int,
+    width: int,
+    *,
+    scale: ScaleFactor,
+    pad_info: PadInfo,
+) -> tuple[int, int]:
+    crop_h = (pad_info.mod_pad_h + pad_info.pre_pad) * scale
+    crop_w = (pad_info.mod_pad_w + pad_info.pre_pad) * scale
+    end_h = height - crop_h if crop_h > 0 else height
+    end_w = width - crop_w if crop_w > 0 else width
+    return end_h, end_w
+
+
+def _unpad_numpy(
+    output: np.ndarray,
+    *,
+    scale: ScaleFactor,
+    pad_info: PadInfo,
+) -> np.ndarray:
+    """Remove scaled pre-padding and modulo-padding from a NumPy NHWC array."""
+    _, h, w, _ = output.shape
+    end_h, end_w = _unpad_bounds(h, w, scale=scale, pad_info=pad_info)
+    return output[:, :end_h, :end_w, :]
+
+
 def unpad_output(
     output: ImageNHWC,
     *,
@@ -79,42 +108,42 @@ def unpad_output(
 ) -> ImageNHWC:
     """Remove scaled pre-padding and modulo-padding from an upscaled NHWC tensor."""
     _, h, w, _ = output.shape
-    crop_h = (pad_info.mod_pad_h + pad_info.pre_pad) * scale
-    crop_w = (pad_info.mod_pad_w + pad_info.pre_pad) * scale
-    end_h = h - crop_h if crop_h > 0 else h
-    end_w = w - crop_w if crop_w > 0 else w
+    end_h, end_w = _unpad_bounds(h, w, scale=scale, pad_info=pad_info)
     return output[:, :end_h, :end_w, :]
 
 
-def run_tiled(
+@dataclass(frozen=True, slots=True)
+class _TileRegion:
+    in_y0_pad: int
+    in_y1_pad: int
+    in_x0_pad: int
+    in_x1_pad: int
+    out_y0: int
+    out_y1: int
+    out_x0: int
+    out_x1: int
+    crop_y0: int
+    crop_y1: int
+    crop_x0: int
+    crop_x1: int
+
+
+def _run_tiled_numpy(
     forward_fn: Callable[[ImageNHWC], ImageNHWC],
     img: ImageNHWC,
     *,
     scale: ScaleFactor,
     tile_size: int,
     tile_pad: int = 10,
-) -> ImageNHWC:
-    """Run super-resolution over overlapping tiles using a single static tile shape.
-
-    Each tile is padded on its bottom/right edges to a fixed static shape
-    divisible by the scale's modulo requirement so XLA compiles ``forward_fn``
-    only once across all interior, edge, and corner tiles.
-
-    Args:
-        forward_fn: Callable mapping an NHWC tensor ``(B, Th, Tw, C)`` to
-            ``(B, Th * scale, Tw * scale, C_out)``.
-        img: Pre-padded NHWC input batch of shape ``(B, H, W, C)``.
-        scale: Model upscaling factor (1, 2, or 4).
-        tile_size: Non-overlapping tile size in input pixels (must be > 0).
-        tile_pad: Overlap context in input pixels added around each tile.
-
-    Returns:
-        Stitched NHWC output batch of shape ``(B, H * scale, W * scale, C_out)``.
-    """
+    tile_batch_size: int = 1,
+) -> np.ndarray:
+    """Run batched static-shape tiled inference and return the stitched NumPy array."""
     if tile_size <= 0:
         raise ValueError(f"tile_size must be > 0, got {tile_size}")
     if tile_pad < 0:
         raise ValueError(f"tile_pad must be >= 0, got {tile_pad}")
+    if tile_batch_size < 1:
+        raise ValueError(f"tile_batch_size must be >= 1, got {tile_batch_size}")
 
     batch, height, width, _ = img.shape
     mod_scale = _mod_scale_for(scale)
@@ -127,9 +156,7 @@ def run_tiled(
     tiles_x = math.ceil(width / tile_size)
     tiles_y = math.ceil(height / tile_size)
 
-    output_np: np.ndarray | None = None
-    out_dtype = img.dtype
-
+    regions: list[_TileRegion] = []
     for ty in range(tiles_y):
         for tx in range(tiles_x):
             in_y0 = ty * tile_size
@@ -142,7 +169,40 @@ def run_tiled(
             in_x0_pad = max(in_x0 - tile_pad, 0)
             in_x1_pad = min(in_x1 + tile_pad, width)
 
-            tile = img[:, in_y0_pad:in_y1_pad, in_x0_pad:in_x1_pad, :]
+            tile_h = in_y1 - in_y0
+            tile_w = in_x1 - in_x0
+
+            crop_y0 = (in_y0 - in_y0_pad) * scale
+            crop_x0 = (in_x0 - in_x0_pad) * scale
+            regions.append(
+                _TileRegion(
+                    in_y0_pad=in_y0_pad,
+                    in_y1_pad=in_y1_pad,
+                    in_x0_pad=in_x0_pad,
+                    in_x1_pad=in_x1_pad,
+                    out_y0=in_y0 * scale,
+                    out_y1=in_y1 * scale,
+                    out_x0=in_x0 * scale,
+                    out_x1=in_x1 * scale,
+                    crop_y0=crop_y0,
+                    crop_y1=crop_y0 + tile_h * scale,
+                    crop_x0=crop_x0,
+                    crop_x1=crop_x0 + tile_w * scale,
+                )
+            )
+
+    output_np: np.ndarray | None = None
+
+    for start in range(0, len(regions), tile_batch_size):
+        chunk = regions[start : start + tile_batch_size]
+        tiles: list[ImageNHWC] = []
+        for region in chunk:
+            tile = img[
+                :,
+                region.in_y0_pad : region.in_y1_pad,
+                region.in_x0_pad : region.in_x1_pad,
+                :,
+            ]
             pad_b = static_h - tile.shape[1]
             pad_r = static_w - tile.shape[2]
             if pad_b > 0 or pad_r > 0:
@@ -151,32 +211,74 @@ def run_tiled(
                     ((0, 0), (0, pad_b), (0, pad_r), (0, 0)),
                     mode="edge",
                 )
+            tiles.append(tile)
 
-            out_tile = np.asarray(forward_fn(tile))
-            if output_np is None:
-                out_c = out_tile.shape[-1]
-                out_dtype = jnp.dtype(out_tile.dtype)
-                output_np = np.empty(
-                    (batch, height * scale, width * scale, out_c),
-                    dtype=out_tile.dtype,
-                )
+        if tile_batch_size == 1:
+            batch_in = tiles[0]
+        else:
+            if len(tiles) < tile_batch_size:
+                tiles.extend([tiles[-1]] * (tile_batch_size - len(tiles)))
+            batch_in = jnp.concatenate(tiles, axis=0)
 
-            tile_h = in_y1 - in_y0
-            tile_w = in_x1 - in_x0
+        out_batch = np.asarray(forward_fn(batch_in))
+        if output_np is None:
+            out_c = out_batch.shape[-1]
+            output_np = np.empty(
+                (batch, height * scale, width * scale, out_c),
+                dtype=out_batch.dtype,
+            )
 
-            out_y0 = in_y0 * scale
-            out_y1 = in_y1 * scale
-            out_x0 = in_x0 * scale
-            out_x1 = in_x1 * scale
-
-            crop_y0 = (in_y0 - in_y0_pad) * scale
-            crop_y1 = crop_y0 + tile_h * scale
-            crop_x0 = (in_x0 - in_x0_pad) * scale
-            crop_x1 = crop_x0 + tile_w * scale
-
-            output_np[:, out_y0:out_y1, out_x0:out_x1, :] = out_tile[
-                :, crop_y0:crop_y1, crop_x0:crop_x1, :
-            ]
+        for idx, region in enumerate(chunk):
+            out_tile = out_batch[idx * batch : (idx + 1) * batch]
+            output_np[:, region.out_y0 : region.out_y1, region.out_x0 : region.out_x1, :] = (
+                out_tile[
+                    :,
+                    region.crop_y0 : region.crop_y1,
+                    region.crop_x0 : region.crop_x1,
+                    :,
+                ]
+            )
 
     assert output_np is not None
-    return jnp.asarray(output_np, dtype=out_dtype)
+    return output_np
+
+
+def run_tiled(
+    forward_fn: Callable[[ImageNHWC], ImageNHWC],
+    img: ImageNHWC,
+    *,
+    scale: ScaleFactor,
+    tile_size: int,
+    tile_pad: int = 10,
+    tile_batch_size: int = 1,
+) -> ImageNHWC:
+    """Run super-resolution over overlapping tiles using a single static tile shape.
+
+    Each tile is padded on its bottom/right edges to a fixed static shape
+    divisible by the scale's modulo requirement, and tiles are dispatched in
+    fixed-size batches of ``tile_batch_size`` (padding the final partial batch)
+    so XLA compiles ``forward_fn`` only once across all interior, edge, and
+    corner tiles.
+
+    Args:
+        forward_fn: Callable mapping an NHWC tensor ``(B * tile_batch_size, Th, Tw, C)``
+            to ``(B * tile_batch_size, Th * scale, Tw * scale, C_out)``.
+        img: Pre-padded NHWC input batch of shape ``(B, H, W, C)``.
+        scale: Model upscaling factor (1, 2, or 4).
+        tile_size: Non-overlapping tile size in input pixels (must be > 0).
+        tile_pad: Overlap context in input pixels added around each tile.
+        tile_batch_size: Number of spatial tiles batched per ``forward_fn`` call
+            (must be >= 1).
+
+    Returns:
+        Stitched NHWC output batch of shape ``(B, H * scale, W * scale, C_out)``.
+    """
+    output_np = _run_tiled_numpy(
+        forward_fn,
+        img,
+        scale=scale,
+        tile_size=tile_size,
+        tile_pad=tile_pad,
+        tile_batch_size=tile_batch_size,
+    )
+    return jnp.asarray(output_np)

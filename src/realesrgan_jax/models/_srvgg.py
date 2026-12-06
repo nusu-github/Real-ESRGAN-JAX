@@ -6,6 +6,7 @@ from enum import StrEnum
 import jax
 import jax.numpy as jnp
 from flax import nnx
+from jax.typing import DTypeLike
 
 from realesrgan_jax.types import ImageNHWC, Precision, ScaleFactor
 
@@ -43,9 +44,7 @@ def pixel_shuffle(x: ImageNHWC, upscale_factor: int) -> ImageNHWC:
     b, h, w, c_in = x.shape
     r2 = upscale_factor * upscale_factor
     if c_in % r2 != 0:
-        raise ValueError(
-            f"Channel count ({c_in}) must be divisible by upscale_factor**2 ({r2})"
-        )
+        raise ValueError(f"Channel count ({c_in}) must be divisible by upscale_factor**2 ({r2})")
     c_out = c_in // r2
     # (B, H, W, C_out, r_h, r_w) -> (B, H, r_h, W, r_w, C_out) -> (B, H*r, W*r, C_out)
     x_view = x.reshape(b, h, w, c_out, upscale_factor, upscale_factor)
@@ -62,19 +61,20 @@ class PReLU(nnx.Module):
         num_parameters: int,
         *,
         init: float = _PRELU_DEFAULT_INIT,
-        dtype: jnp.dtype = _DEFAULT_DTYPE,
-        param_dtype: jnp.dtype = _DEFAULT_DTYPE,
+        dtype: DTypeLike = _DEFAULT_DTYPE,
+        param_dtype: DTypeLike = _DEFAULT_DTYPE,
     ) -> None:
         if num_parameters < 1:
             raise ValueError(f"num_parameters must be >= 1, got {num_parameters}")
-        self.dtype = dtype
-        self.weight = nnx.Param(jnp.full((num_parameters,), init, dtype=param_dtype))
+        self.dtype = jnp.dtype(dtype)
+        self.weight = nnx.Param(jnp.full((num_parameters,), init, dtype=jnp.dtype(param_dtype)))
 
     def __call__(self, x: ImageNHWC) -> ImageNHWC:
         """Apply channel-wise parametric ReLU."""
         x_cast = jnp.asarray(x, dtype=self.dtype)
         slope = self.weight[...].astype(self.dtype)
-        return jnp.where(x_cast >= 0, x_cast, x_cast * slope)
+        zero = jnp.zeros((), dtype=self.dtype)
+        return jnp.maximum(x_cast, zero) + jnp.minimum(x_cast, zero) * slope
 
 
 @dataclass(frozen=True, slots=True)
@@ -139,8 +139,10 @@ class SRVGGNetCompact(nnx.Module):
             "rngs": rngs,
         }
         convs: list[nnx.Conv] = [nnx.Conv(config.num_in_ch, config.num_feat, **conv_kwargs)]
-        for _ in range(config.num_conv):
-            convs.append(nnx.Conv(config.num_feat, config.num_feat, **conv_kwargs))
+        convs.extend(
+            nnx.Conv(config.num_feat, config.num_feat, **conv_kwargs)
+            for _ in range(config.num_conv)
+        )
         convs.append(
             nnx.Conv(
                 config.num_feat,
@@ -150,17 +152,19 @@ class SRVGGNetCompact(nnx.Module):
         )
         self.convs = nnx.List(convs)
 
-        prelus: list[PReLU] = []
-        if config.act_type == ActivationType.PRELU:
-            for _ in range(config.num_conv + 1):
-                prelus.append(
-                    PReLU(
-                        config.num_feat,
-                        init=_PRELU_DEFAULT_INIT,
-                        dtype=dtype,
-                        param_dtype=param_dtype,
-                    )
+        prelus: list[PReLU] = (
+            [
+                PReLU(
+                    config.num_feat,
+                    init=_PRELU_DEFAULT_INIT,
+                    dtype=dtype,
+                    param_dtype=param_dtype,
                 )
+                for _ in range(config.num_conv + 1)
+            ]
+            if config.act_type == ActivationType.PRELU
+            else []
+        )
         self.prelus = nnx.List(prelus)
 
     def _activate(self, x: ImageNHWC, idx: int) -> ImageNHWC:

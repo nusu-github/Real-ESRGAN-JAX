@@ -8,8 +8,9 @@ Canonical import path: ``realesrgan_jax.quantize``.
   shape-polymorphic StableHLO export with ``jax.export``.
 * :func:`export_pjrt_bundle`, :class:`PjrtBundleMetadata`:
   static-shape PJRT AOT executable bundles for native runtimes.
-* :func:`benchmark_sr_model` and :func:`trace_to`: latency/throughput/memory
-  benchmarking and XProf tracing.
+* :func:`benchmark_sr_model`, :func:`enable_compilation_cache`, and
+  :func:`trace_to`: latency/throughput/memory benchmarking, persistent XLA
+  compilation caching, and XProf tracing.
 """
 
 from realesrgan_jax.quantize._export import (
@@ -20,7 +21,12 @@ from realesrgan_jax.quantize._export import (
     load_exported,
     save_exported,
 )
-from realesrgan_jax.quantize._profile import BenchmarkResult, benchmark_sr_model, trace_to
+from realesrgan_jax.quantize._profile import (
+    BenchmarkResult,
+    benchmark_sr_model,
+    enable_compilation_cache,
+    trace_to,
+)
 from realesrgan_jax.quantize._recipes import (
     W8_INT8,
     W8A8_FP8,
@@ -47,6 +53,7 @@ __all__ = [
     "UnsupportedQuantizationError",
     "benchmark_sr_model",
     "default_spatial_multiple",
+    "enable_compilation_cache",
     "export_pjrt_bundle",
     "export_sr_model",
     "input_backend",

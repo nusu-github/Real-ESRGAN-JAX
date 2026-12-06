@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from pathlib import Path
+from typing import TYPE_CHECKING
 
 import jax
 import jax.numpy as jnp
@@ -24,6 +24,9 @@ from realesrgan_jax.inference import (
     unpad_output,
 )
 from realesrgan_jax.models import RRDBNet, RRDBNetConfig, SRVGGConfig, SRVGGNetCompact
+
+if TYPE_CHECKING:
+    from pathlib import Path
 
 
 class _NearestScaleModel(nnx.Module):
@@ -104,10 +107,8 @@ class TestDNI:
 
 
 class TestPaddingAndTiling:
-    @pytest.mark.parametrize("scale,expected_mod", [(1, 4), (2, 2), (4, 1)])
-    def test_pad_and_unpad_restores_exact_scaled_size(
-        self, scale: int, expected_mod: int
-    ) -> None:
+    @pytest.mark.parametrize(("scale", "expected_mod"), [(1, 4), (2, 2), (4, 1)])
+    def test_pad_and_unpad_restores_exact_scaled_size(self, scale: int, expected_mod: int) -> None:
         img = jnp.arange(1 * 7 * 9 * 3, dtype=jnp.float32).reshape(1, 7, 9, 3)
         padded, info = pad_for_inference(img, scale=scale, pre_pad=5)  # type: ignore[arg-type]
         assert padded.shape[1] % expected_mod == 0
@@ -133,6 +134,63 @@ class TestPaddingAndTiling:
         np.testing.assert_array_equal(tiled, expected)
         # All tiles must share a single static shape to prevent XLA recompilation.
         assert len(seen_shapes) == 1
+
+    @pytest.mark.parametrize("img_hw", [(6, 6), (17, 23), (25, 17)])
+    def test_batched_tiled_inference_matches_single_tile_and_static_shape(
+        self, img_hw: tuple[int, int]
+    ) -> None:
+        h, w = img_hw
+        scale = 4
+        model = SRVGGNetCompact(
+            SRVGGConfig(num_feat=8, num_conv=2, upscale=scale),
+            rngs=nnx.Rngs(7),
+        )
+
+        # Verify run_tiled compiles a single static batched shape and reduces call count.
+        seen_shapes: list[tuple[int, ...]] = []
+
+        @nnx.jit
+        def jit_model(m: SRVGGNetCompact, inp: jax.Array) -> jax.Array:
+            return m(inp)
+
+        def recording_forward(batch_tiles: jax.Array) -> jax.Array:
+            seen_shapes.append(tuple(batch_tiles.shape))
+            return jit_model(model, batch_tiles)
+
+        x = jax.random.uniform(jax.random.PRNGKey(13), (1, h, w, 3), dtype=jnp.float32)
+        out_b1 = run_tiled(recording_forward, x, scale=scale, tile_size=8, tile_pad=3)
+        calls_b1 = len(seen_shapes)
+        seen_shapes.clear()
+
+        out_b4 = run_tiled(
+            recording_forward, x, scale=scale, tile_size=8, tile_pad=3, tile_batch_size=4
+        )
+        assert len(set(seen_shapes)) == 1
+        assert seen_shapes[0][0] == 4
+        assert len(seen_shapes) == (calls_b1 + 3) // 4
+        np.testing.assert_allclose(np.asarray(out_b4), np.asarray(out_b1), atol=1e-5, rtol=1e-5)
+
+        # Verify end-to-end RealESRGANUpsampler.enhance matches between tile_batch_size=1 and 4.
+        img_u8 = np.random.default_rng(h * 100 + w).integers(0, 256, size=(h, w, 3), dtype=np.uint8)
+        up_b1 = RealESRGANUpsampler(
+            model,
+            UpsamplerConfig(scale=scale, tile_size=8, tile_pad=3, tile_batch_size=1, pre_pad=2),
+        )
+        up_b4 = RealESRGANUpsampler(
+            model,
+            UpsamplerConfig(scale=scale, tile_size=8, tile_pad=3, tile_batch_size=4, pre_pad=2),
+        )
+        res_b1, mode_b1 = up_b1.enhance(img_u8)
+        res_b4, mode_b4 = up_b4.enhance(img_u8)
+        assert mode_b1 == mode_b4 == ImageMode.RGB
+        np.testing.assert_array_equal(res_b4, res_b1)
+
+    def test_invalid_tile_batch_size_raises(self) -> None:
+        with pytest.raises(ValueError, match="tile_batch_size"):
+            UpsamplerConfig(tile_batch_size=0)
+        x = jnp.zeros((1, 8, 8, 3), dtype=jnp.float32)
+        with pytest.raises(ValueError, match="tile_batch_size"):
+            run_tiled(lambda t: t, x, scale=1, tile_size=4, tile_batch_size=0)
 
     @pytest.mark.parametrize("scale", [1, 2, 4])
     def test_tiled_rrdbnet_on_odd_dimensions(self, scale: int) -> None:
@@ -177,7 +235,8 @@ class TestRealESRGANUpsampler:
         assert mode_gray == ImageMode.L
         assert out_gray.dtype == np.float32
         assert out_gray.shape == (24, 32)
-        assert float(out_gray.min()) >= 0.0 and float(out_gray.max()) <= 1.0
+        assert float(out_gray.min()) >= 0.0
+        assert float(out_gray.max()) <= 1.0
 
         # RGBA with both alpha upsampler modes.
         rgba = np.zeros((6, 8, 4), dtype=np.uint8)

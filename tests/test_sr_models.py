@@ -189,6 +189,15 @@ class TestSRVGGNetCompact:
         expected = jnp.array([[[[2.0, -2.0, 1.0], [-1.0, 3.0, 0.0]]]], dtype=jnp.float32)
         np.testing.assert_allclose(prelu(x), expected, atol=1e-6)
 
+        for dtype in (jnp.float32, jnp.float16, jnp.bfloat16):
+            p = PReLU(num_parameters=4, dtype=dtype, param_dtype=jnp.float32)
+            p.weight[...] = jnp.array([-0.3, 0.0, 0.25, 1.5], dtype=jnp.float32)
+            inp = jax.random.normal(jax.random.PRNGKey(11), (1, 4, 4, 4), dtype=dtype)
+            out = p(inp)
+            assert out.dtype == dtype
+            ref = jnp.where(inp >= 0, inp, inp * p.weight[...].astype(dtype))
+            np.testing.assert_array_equal(np.asarray(out), np.asarray(ref))
+
     def test_zeroed_convs_match_nearest_skip_connection(self) -> None:
         cfg = SRVGGConfig(num_feat=8, num_conv=2, upscale=4)
         model = SRVGGNetCompact(cfg, rngs=nnx.Rngs(0))
@@ -249,9 +258,7 @@ class TestSpectralNormAndDiscriminator:
         x = jax.random.uniform(jax.random.PRNGKey(2), (2, 32, 32, 3))
 
         @nnx.jit
-        def train_step(
-            model: UNetDiscriminatorSN, inp: jax.Array
-        ) -> tuple[jax.Array, nnx.State]:
+        def train_step(model: UNetDiscriminatorSN, inp: jax.Array) -> tuple[jax.Array, nnx.State]:
             def loss_fn(m: UNetDiscriminatorSN) -> jax.Array:
                 logits = m(inp, update_stats=True)
                 return jnp.mean(logits**2)

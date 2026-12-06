@@ -6,10 +6,10 @@ Canonical import path: ``realesrgan_jax.cli``.
 from __future__ import annotations
 
 import argparse
-from collections.abc import Sequence
+import os
 from dataclasses import replace
 from pathlib import Path
-from typing import cast
+from typing import TYPE_CHECKING, cast
 
 import jax
 from flax import nnx
@@ -34,6 +34,7 @@ from realesrgan_jax.quantize import (
     W8A8_INT8,
     QuantRecipe,
     benchmark_sr_model,
+    enable_compilation_cache,
     export_pjrt_bundle,
     export_sr_model,
     quantize_sr_model,
@@ -51,6 +52,9 @@ from realesrgan_jax.weights import (
     load_srvgg_weights,
 )
 
+if TYPE_CHECKING:
+    from collections.abc import Sequence
+
 _IMAGE_EXTENSIONS: frozenset[str] = frozenset(
     {".png", ".jpg", ".jpeg", ".bmp", ".tif", ".tiff", ".webp"}
 )
@@ -60,6 +64,28 @@ _RECIPE_MAP: dict[str, QuantRecipe] = {
     "w8_int8": W8_INT8,
     "w8a8_fp8": W8A8_FP8,
 }
+
+
+_DISABLE_CACHE_ENV = "REALESRGAN_JAX_DISABLE_CACHE"
+
+
+def _should_enable_compilation_cache(no_cache: bool) -> bool:
+    if no_cache:
+        return False
+    raw = os.environ.get(_DISABLE_CACHE_ENV, "").strip().lower()
+    return raw not in ("1", "true", "yes")
+
+
+def _add_no_cache_arg(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument(
+        "--no-cache",
+        action="store_true",
+        default=argparse.SUPPRESS,
+        help=(
+            "Disable the persistent XLA compilation cache "
+            f"(also controlled via {_DISABLE_CACHE_ENV}=1)."
+        ),
+    )
 
 
 def _add_model_args(
@@ -169,9 +195,7 @@ def _instantiate_sr_model(
 
         if dni_weight is not None:
             if spec.dni_pair is None:
-                raise ValueError(
-                    f"Model {model_arg!r} does not define a DNI companion checkpoint."
-                )
+                raise ValueError(f"Model {model_arg!r} does not define a DNI companion checkpoint.")
             if not (0.0 <= dni_weight <= 1.0):
                 raise ValueError(f"--dni-weight must be in [0.0, 1.0], got {dni_weight}.")
             pair_model: RRDBNet | SRVGGNetCompact = (
@@ -199,7 +223,7 @@ def _instantiate_sr_model(
     if dni_weight is not None:
         raise ValueError("--dni-weight is only supported with registered DNI pretrained models.")
 
-    scale = cast(ScaleFactor, args.scale if args.scale is not None else 4)
+    scale = cast("ScaleFactor", args.scale if args.scale is not None else 4)
     if args.arch == "rrdb":
         rrdb_cfg = RRDBNetConfig(
             scale=scale,
@@ -227,9 +251,7 @@ def _collect_input_images(input_path: Path) -> list[Path]:
         return [input_path]
     if input_path.is_dir():
         files = sorted(
-            p
-            for p in input_path.iterdir()
-            if p.is_file() and p.suffix.lower() in _IMAGE_EXTENSIONS
+            p for p in input_path.iterdir() if p.is_file() and p.suffix.lower() in _IMAGE_EXTENSIONS
         )
         if not files:
             raise FileNotFoundError(f"No supported image files found in {input_path}.")
@@ -257,6 +279,7 @@ def _cmd_upscale(args: argparse.Namespace) -> int:
             scale=native_scale,
             tile_size=args.tile,
             tile_pad=args.tile_pad,
+            tile_batch_size=args.tile_batch_size,
             pre_pad=args.pre_pad,
             alpha_upsampler=AlphaUpsamplerMode(args.alpha_upsampler),
             precision=precision,
@@ -398,9 +421,7 @@ def _cmd_quantize(args: argparse.Namespace) -> int:
         fp_res = benchmark_sr_model(model, input_shape, warmup=2, iterations=5, dtype=dtype)
         if args.trace_dir is not None:
             with trace_to(args.trace_dir):
-                q_res = benchmark_sr_model(
-                    qmodel, input_shape, warmup=2, iterations=5, dtype=dtype
-                )
+                q_res = benchmark_sr_model(qmodel, input_shape, warmup=2, iterations=5, dtype=dtype)
         else:
             q_res = benchmark_sr_model(qmodel, input_shape, warmup=2, iterations=5, dtype=dtype)
         print(
@@ -478,16 +499,32 @@ def build_parser() -> argparse.ArgumentParser:
         prog="realesrgan-jax",
         description="Real-ESRGAN, GFPGAN, and Qwix quantization CLI on the JAX AI Stack.",
     )
+    parser.add_argument(
+        "--no-cache",
+        action="store_true",
+        default=False,
+        help=(
+            "Disable the persistent XLA compilation cache "
+            f"(also controlled via {_DISABLE_CACHE_ENV}=1)."
+        ),
+    )
     subparsers = parser.add_subparsers(dest="command", required=True)
 
     # 1. upscale
     p_up = subparsers.add_parser("upscale", help="Upscale a single image or directory of images.")
+    _add_no_cache_arg(p_up)
     p_up.add_argument("--input", "-i", type=Path, required=True, help="Input image or folder.")
     p_up.add_argument("--output", "-o", type=Path, required=True, help="Output image or folder.")
     _add_model_args(p_up)
     p_up.add_argument("--outscale", type=float, default=None, help="Final output scale factor.")
     p_up.add_argument("--tile", type=int, default=0, help="Tile size (0 disables tiling).")
     p_up.add_argument("--tile-pad", type=int, default=10, help="Tile overlap padding in pixels.")
+    p_up.add_argument(
+        "--tile-batch-size",
+        type=int,
+        default=1,
+        help="Number of spatial tiles batched per device call when tiling (default: 1).",
+    )
     p_up.add_argument("--pre-pad", type=int, default=10, help="Border pre-padding in pixels.")
     p_up.add_argument(
         "--dni-weight",
@@ -516,6 +553,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     # 2. train
     p_tr = subparsers.add_parser("train", help="Run Stage 1 RealESRNet or Stage 2 RealESRGAN.")
+    _add_no_cache_arg(p_tr)
     p_tr.add_argument(
         "--stage",
         choices=("realesrnet", "realesrgan"),
@@ -538,6 +576,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     # 3. quantize
     p_q = subparsers.add_parser("quantize", help="Apply Qwix PTQ and optionally benchmark.")
+    _add_no_cache_arg(p_q)
     _add_model_args(p_q)
     p_q.add_argument(
         "--recipe",
@@ -558,6 +597,7 @@ def build_parser() -> argparse.ArgumentParser:
         "export",
         help="Serialize an SR model to StableHLO or a PJRT AOT bundle.",
     )
+    _add_no_cache_arg(p_ex)
     _add_model_args(p_ex, default_precision=None)
     p_ex.add_argument(
         "--format",
@@ -606,6 +646,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     """Parse CLI arguments and dispatch the requested subcommand."""
     parser = build_parser()
     args = parser.parse_args(argv)
+    if _should_enable_compilation_cache(bool(getattr(args, "no_cache", False))):
+        enable_compilation_cache()
     handler = args.handler
     return int(handler(args))
 

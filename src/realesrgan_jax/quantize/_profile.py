@@ -1,8 +1,9 @@
 """Latency, throughput, and memory benchmarking plus XProf tracing for SR models."""
 
+import os
 import statistics
 import time
-from collections.abc import Iterator
+from collections.abc import Generator
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
@@ -12,6 +13,44 @@ import jax.numpy as jnp
 from flax import nnx
 
 from realesrgan_jax.types import PRNGKey
+
+_CACHE_DIR_ENV = "REALESRGAN_JAX_CACHE_DIR"
+_DEFAULT_CACHE_SUBDIR = Path(".cache") / "realesrgan_jax" / "xla_cache"
+
+
+def enable_compilation_cache(cache_dir: Path | str | None = None) -> Path:
+    """Enable JAX's persistent on-disk XLA compilation cache.
+
+    Configures ``jax_compilation_cache_dir``, sets
+    ``jax_persistent_cache_min_entry_size_bytes = -1``, and sets
+    ``jax_persistent_cache_min_compile_time_secs = 0`` so compiled executables
+    are cached across processes.
+
+    Cache directory resolution order:
+    1. Explicit ``cache_dir`` argument.
+    2. ``REALESRGAN_JAX_CACHE_DIR`` environment variable (if non-empty).
+    3. ``~/.cache/realesrgan_jax/xla_cache``.
+
+    Args:
+        cache_dir: Optional directory path for cached XLA executables.
+
+    Returns:
+        The resolved cache directory path (created if missing).
+    """
+    if cache_dir is not None:
+        resolved = Path(cache_dir).expanduser().resolve()
+    else:
+        env_dir = os.environ.get(_CACHE_DIR_ENV, "").strip()
+        if env_dir:
+            resolved = Path(env_dir).expanduser().resolve()
+        else:
+            resolved = (Path.home() / _DEFAULT_CACHE_SUBDIR).resolve()
+
+    resolved.mkdir(parents=True, exist_ok=True)
+    jax.config.update("jax_compilation_cache_dir", str(resolved))
+    jax.config.update("jax_persistent_cache_min_entry_size_bytes", -1)
+    jax.config.update("jax_persistent_cache_min_compile_time_secs", 0)
+    return resolved
 
 
 @dataclass(frozen=True, slots=True)
@@ -139,7 +178,7 @@ def benchmark_sr_model(
 
 
 @contextmanager
-def trace_to(logdir: str | Path) -> Iterator[Path]:
+def trace_to(logdir: str | Path) -> Generator[Path]:
     """Record a JAX profiler trace of the enclosed block into ``logdir``.
 
     The trace is written under ``logdir/plugins/profile/<run>/`` as ``*.xplane.pb``

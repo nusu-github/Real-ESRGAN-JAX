@@ -12,7 +12,12 @@ import jax.numpy as jnp
 import numpy as np
 from flax import nnx
 
-from realesrgan_jax.inference._tiling import pad_for_inference, run_tiled, unpad_output
+from realesrgan_jax.inference._tiling import (
+    _run_tiled_numpy,
+    _unpad_numpy,
+    pad_for_inference,
+    unpad_output,
+)
 from realesrgan_jax.types import ImageNHWC, Precision, ScaleFactor
 
 
@@ -57,6 +62,8 @@ class UpsamplerConfig:
         scale: Native upscaling factor of the underlying SR model (1, 2, or 4).
         tile_size: Spatial tile size in input pixels (``0`` disables tiling).
         tile_pad: Overlap context in input pixels around each tile.
+        tile_batch_size: Number of spatial tiles batched per device call when tiling
+            is enabled (must be >= 1).
         pre_pad: Reflection padding applied on bottom/right borders before inference.
         alpha_upsampler: Strategy for upscaling alpha channels on RGBA images.
         precision: Compute floating-point precision for model forward execution.
@@ -65,6 +72,7 @@ class UpsamplerConfig:
     scale: ScaleFactor = 4
     tile_size: int = 0
     tile_pad: int = 10
+    tile_batch_size: int = 1
     pre_pad: int = 10
     alpha_upsampler: AlphaUpsamplerMode = AlphaUpsamplerMode.REALESRGAN
     precision: Precision = Precision.FLOAT32
@@ -76,6 +84,8 @@ class UpsamplerConfig:
             raise ValueError(f"tile_size must be >= 0, got {self.tile_size}")
         if self.tile_pad < 0:
             raise ValueError(f"tile_pad must be >= 0, got {self.tile_pad}")
+        if self.tile_batch_size < 1:
+            raise ValueError(f"tile_batch_size must be >= 1, got {self.tile_batch_size}")
         if self.pre_pad < 0:
             raise ValueError(f"pre_pad must be >= 0, got {self.pre_pad}")
 
@@ -174,6 +184,23 @@ class RealESRGANUpsampler:
     def _run_model(self, x: ImageNHWC) -> ImageNHWC:
         return _jit_model_forward(self.model, jnp.asarray(x, dtype=self._dtype))
 
+    def _enhance_tiled_numpy(self, image_nhwc: ImageNHWC) -> np.ndarray:
+        padded, pad_info = pad_for_inference(
+            jnp.asarray(image_nhwc, dtype=self._dtype),
+            scale=self.config.scale,
+            pre_pad=self.config.pre_pad,
+        )
+        stitched = _run_tiled_numpy(
+            self._run_model,
+            padded,
+            scale=self.config.scale,
+            tile_size=self.config.tile_size,
+            tile_pad=self.config.tile_pad,
+            tile_batch_size=self.config.tile_batch_size,
+        )
+        cropped = _unpad_numpy(stitched, scale=self.config.scale, pad_info=pad_info)
+        return np.clip(cropped.astype(np.float32, copy=False), 0.0, 1.0)
+
     def enhance_array(self, image_nhwc: ImageNHWC) -> ImageNHWC:
         """Upscale a float ``[0, 1]`` NHWC image batch using configured padding and tiling.
 
@@ -184,26 +211,21 @@ class RealESRGANUpsampler:
             Upscaled NHWC array of shape ``(B, H * scale, W * scale, 3)``
             clipped to ``[0.0, 1.0]`` as ``float32``.
         """
+        if self.config.tile_size > 0:
+            return jnp.asarray(self._enhance_tiled_numpy(image_nhwc), dtype=jnp.float32)
         padded, pad_info = pad_for_inference(
             jnp.asarray(image_nhwc, dtype=self._dtype),
             scale=self.config.scale,
             pre_pad=self.config.pre_pad,
         )
-        if self.config.tile_size > 0:
-            raw_out = run_tiled(
-                self._run_model,
-                padded,
-                scale=self.config.scale,
-                tile_size=self.config.tile_size,
-                tile_pad=self.config.tile_pad,
-            )
-        else:
-            raw_out = self._run_model(padded)
+        raw_out = self._run_model(padded)
         cropped = unpad_output(raw_out, scale=self.config.scale, pad_info=pad_info)
         return jnp.clip(cropped.astype(jnp.float32), 0.0, 1.0)
 
     def _upscale_rgb_float(self, rgb_f32: np.ndarray) -> np.ndarray:
         batch = jnp.asarray(rgb_f32[None, ...], dtype=self._dtype)
+        if self.config.tile_size > 0:
+            return self._enhance_tiled_numpy(batch)[0]
         out = self.enhance_array(batch)
         return np.asarray(out[0], dtype=np.float32)
 

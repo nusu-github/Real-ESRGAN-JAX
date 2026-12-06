@@ -22,6 +22,7 @@ from realesrgan_jax.quantize import (
     QuantScheme,
     UnsupportedQuantizationError,
     benchmark_sr_model,
+    enable_compilation_cache,
     export_pjrt_bundle,
     export_sr_model,
     load_exported,
@@ -142,7 +143,8 @@ def test_integer_int8_ptq_runs_with_int8_weights_on_cpu() -> None:
 
     assert "int8" in quantized_param_dtypes(qmodel)
     assert next(iter(out.devices())).platform == "cpu"
-    assert out.shape == ref.shape and out.dtype == ref.dtype
+    assert out.shape == ref.shape
+    assert out.dtype == ref.dtype
     assert _psnr(out, ref) >= 35.0
 
 
@@ -178,7 +180,8 @@ def test_qat_gradients_are_finite_and_training_reduces_loss(recipe: QuantRecipe)
 
     first_loss, grads = train_step(qat_model, optimizer)
     leaves = jax.tree.leaves(grads)
-    assert leaves and all(bool(jnp.all(jnp.isfinite(g))) for g in leaves)
+    assert leaves
+    assert all(bool(jnp.all(jnp.isfinite(g))) for g in leaves)
     assert sum(bool(jnp.any(g != 0)) for g in leaves) == len(leaves)
 
     losses = [float(train_step(qat_model, optimizer)[0]) for _ in range(15)]
@@ -237,6 +240,53 @@ def test_exported_fp8_ptq_model_matches_quantized_model(tmp_path: Path) -> None:
     np.testing.assert_allclose(
         np.asarray(restored.call(x)), np.asarray(qmodel(x)), atol=1e-5, rtol=1e-5
     )
+
+
+@pytest.mark.parametrize("precision", [Precision.FLOAT32, Precision.FLOAT16])
+def test_exported_srvgg_prelu_does_not_duplicate_convolutions(precision: Precision) -> None:
+    num_conv = 4
+    model = SRVGGNetCompact(
+        SRVGGConfig(num_feat=16, num_conv=num_conv, upscale=4, dtype=precision),
+        rngs=nnx.Rngs(0),
+    )
+    # Non-uniform per-channel PReLU slopes and non-zero biases trigger XLA's
+    # AlgebraicSimplifier conv duplication if PReLU is expressed with jnp.where.
+    key = jax.random.key(42)
+    for prelu in model.prelus:
+        key, sk = jax.random.split(key)
+        prelu.weight[...] = jax.random.uniform(
+            sk, prelu.weight[...].shape, minval=-0.5, maxval=0.5, dtype=jnp.float32
+        )
+    for conv in model.convs:
+        assert conv.bias is not None
+        key, sk = jax.random.split(key)
+        conv.bias[...] = jax.random.normal(sk, conv.bias[...].shape, dtype=jnp.float32) * 0.1
+
+    dtype = precision.to_dtype()
+    platform = "cuda" if _HAS_GPU else "cpu"
+    exported = export_sr_model(
+        model,
+        batch_size=1,
+        height=16,
+        width=16,
+        dtype=dtype,
+        platforms=(platform,),
+    )
+    in_aval = jax.ShapeDtypeStruct((1, 16, 16, 3), dtype)
+    compiled = jax.jit(exported.call).lower(in_aval).compile()
+    hlo_text = compiled.as_text()
+    assert hlo_text is not None
+
+    conv_ops = [
+        line for line in hlo_text.splitlines() if "__cudnn$conv" in line or "convolution(" in line
+    ]
+    assert len(conv_ops) == num_conv + 2
+
+    x = jax.random.uniform(jax.random.key(99), (1, 16, 16, 3), dtype=dtype)
+    expected = model(x)
+    actual = compiled(x)
+    tol = 2e-3 if precision is Precision.FLOAT16 else 1e-5
+    np.testing.assert_allclose(np.asarray(actual), np.asarray(expected), atol=tol, rtol=tol)
 
 
 # ---------------------------------------------------------------------------
@@ -385,3 +435,35 @@ def test_trace_to_writes_xplane_profile(tmp_path: Path) -> None:
         model(x).block_until_ready()
     assert logdir == (tmp_path / "trace").resolve()
     assert list(logdir.rglob("*.xplane.pb"))
+
+
+def test_enable_compilation_cache_configures_jax_and_env_override(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    orig_dir = jax.config.jax_compilation_cache_dir
+    orig_min_bytes = jax.config.jax_persistent_cache_min_entry_size_bytes
+    orig_min_secs = jax.config.jax_persistent_cache_min_compile_time_secs
+    try:
+        explicit_dir = tmp_path / "explicit_xla_cache"
+        resolved = enable_compilation_cache(explicit_dir)
+        assert resolved == explicit_dir.resolve()
+        assert resolved.is_dir()
+        assert jax.config.jax_compilation_cache_dir == str(resolved)
+        assert jax.config.jax_persistent_cache_min_entry_size_bytes == -1
+        assert jax.config.jax_persistent_cache_min_compile_time_secs == 0
+
+        # Compiling a fresh jitted computation should populate cache files.
+        out = jax.jit(lambda a: a * 3.0 + 2.0)(jnp.ones((4, 4), dtype=jnp.float32))
+        out.block_until_ready()
+        assert any(resolved.iterdir())
+
+        env_dir = tmp_path / "env_xla_cache"
+        monkeypatch.setenv("REALESRGAN_JAX_CACHE_DIR", str(env_dir))
+        env_resolved = enable_compilation_cache()
+        assert env_resolved == env_dir.resolve()
+        assert env_resolved.is_dir()
+        assert jax.config.jax_compilation_cache_dir == str(env_resolved)
+    finally:
+        jax.config.update("jax_compilation_cache_dir", orig_dir)
+        jax.config.update("jax_persistent_cache_min_entry_size_bytes", orig_min_bytes)
+        jax.config.update("jax_persistent_cache_min_compile_time_secs", orig_min_secs)

@@ -3,9 +3,8 @@
 from __future__ import annotations
 
 import logging
-from collections.abc import Iterable, Iterator, Mapping
 from dataclasses import dataclass, field
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import grain
 import jax
@@ -14,12 +13,16 @@ import numpy as np
 from flax import nnx
 
 from realesrgan_jax.losses import calculate_psnr, calculate_ssim
-from realesrgan_jax.training._checkpoint import TrainingCheckpointer
-from realesrgan_jax.training._config import RealESRGANTrainConfig, RealESRNetTrainConfig
 from realesrgan_jax.training._ema import ema_model
-from realesrgan_jax.training._sharding import DataParallelMesh
 from realesrgan_jax.training._state import RealESRGANState, RealESRNetState, TrainState
 from realesrgan_jax.training._steps import realesrgan_train_step, realesrnet_train_step
+
+if TYPE_CHECKING:
+    from collections.abc import Iterable, Iterator, Mapping
+
+    from realesrgan_jax.training._checkpoint import TrainingCheckpointer
+    from realesrgan_jax.training._config import RealESRGANTrainConfig, RealESRNetTrainConfig
+    from realesrgan_jax.training._sharding import DataParallelMesh
 
 _LOGGER = logging.getLogger("realesrgan_jax.training")
 
@@ -223,9 +226,7 @@ def train_realesrnet(
         else RealESRNetState.create(config, rngs=rngs or nnx.Rngs(config.seed))
     )
 
-    def step_fn(
-        s: RealESRNetState, batch: dict[str, jax.Array], key: jax.Array, step: int
-    ) -> Any:
+    def step_fn(s: RealESRNetState, batch: dict[str, jax.Array], key: jax.Array, step: int) -> Any:
         del step
         s.ema, s.pool, metrics = realesrnet_train_step(
             s.net_g, s.opt_g, s.ema, s.pool, batch, key, config=config
@@ -284,9 +285,7 @@ def train_realesrgan(
         else RealESRGANState.create(config, rngs=rngs or nnx.Rngs(config.seed))
     )
 
-    def step_fn(
-        s: RealESRGANState, batch: dict[str, jax.Array], key: jax.Array, step: int
-    ) -> Any:
+    def step_fn(s: RealESRGANState, batch: dict[str, jax.Array], key: jax.Array, step: int) -> Any:
         s.ema, s.pool, metrics = realesrgan_train_step(
             s.net_g,
             s.net_d,
