@@ -1,4 +1,4 @@
-"""Quantization, StableHLO export, and profiling for super-resolution models.
+"""Quantization, StableHLO/PJRT export, and profiling for super-resolution models.
 
 Canonical import path: ``realesrgan_jax.quantize``.
 
@@ -6,12 +6,16 @@ Canonical import path: ``realesrgan_jax.quantize``.
   driven by a typed :class:`QuantRecipe` (see the module notes on GPU int8 support).
 * :func:`export_sr_model`, :func:`save_exported`, :func:`load_exported`:
   shape-polymorphic StableHLO export with ``jax.export``.
+* :func:`export_pjrt_bundle`, :class:`PjrtBundleMetadata`:
+  static-shape PJRT AOT executable bundles for native runtimes.
 * :func:`benchmark_sr_model` and :func:`trace_to`: latency/throughput/memory
   benchmarking and XProf tracing.
 """
 
 from realesrgan_jax.quantize._export import (
+    PjrtBundleMetadata,
     default_spatial_multiple,
+    export_pjrt_bundle,
     export_sr_model,
     load_exported,
     save_exported,
@@ -36,12 +40,14 @@ __all__ = [
     "W8A8_INT8",
     "W8_INT8",
     "BenchmarkResult",
+    "PjrtBundleMetadata",
     "QuantExecution",
     "QuantRecipe",
     "QuantScheme",
     "UnsupportedQuantizationError",
     "benchmark_sr_model",
     "default_spatial_multiple",
+    "export_pjrt_bundle",
     "export_sr_model",
     "input_backend",
     "load_exported",

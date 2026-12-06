@@ -1,5 +1,6 @@
 """Behavioral tests for the ``realesrgan_jax.cli`` subcommands."""
 
+import json
 from pathlib import Path
 
 import jax
@@ -108,7 +109,25 @@ def test_cli_parser_covers_all_subcommands_and_flags() -> None:
         ]
     )
     assert ex.command == "export"
+    assert ex.format == "stablehlo"
     assert ex.polymorphic is True
+
+    ex_pjrt = parser.parse_args(
+        [
+            "export",
+            "--format",
+            "pjrt",
+            "--model",
+            "realesr-general-x4v3",
+            "--output",
+            "bundle_dir",
+        ]
+    )
+    assert ex_pjrt.command == "export"
+    assert ex_pjrt.format == "pjrt"
+    assert ex_pjrt.height is None
+    assert ex_pjrt.width is None
+    assert ex_pjrt.precision is None
 
 
 def test_cli_upscale_single_and_directory_roundtrip(
@@ -264,5 +283,62 @@ def test_cli_rejects_missing_model_file(tmp_path: Path) -> None:
                 str(tmp_path / "out.png"),
                 "--model",
                 str(tmp_path / "does_not_exist.safetensors"),
+            ]
+        )
+
+
+def test_cli_export_pjrt_bundle(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    ckpt = tmp_path / "tiny_srvgg.safetensors"
+    _save_tiny_srvgg_checkpoint(ckpt, scale=4)
+
+    bundle_dir = tmp_path / "pjrt_bundle"
+    rc = main(
+        [
+            "export",
+            "--format",
+            "pjrt",
+            "--model",
+            str(ckpt),
+            "--arch",
+            "srvgg",
+            "--scale",
+            "4",
+            "--num-feat",
+            "16",
+            "--num-conv",
+            "2",
+            "--height",
+            "16",
+            "--width",
+            "16",
+            "--output",
+            str(bundle_dir),
+        ]
+    )
+    assert rc == 0
+    assert "Exported PJRT bundle" in capsys.readouterr().out
+
+    meta = json.loads((bundle_dir / "metadata.json").read_text(encoding="utf-8"))
+    assert meta["model_name"] == "tiny_srvgg"
+    assert meta["scale"] == 4
+    assert meta["dtype"] == "float16"
+    assert meta["input_shape"] == [1, 16, 16, 3]
+    assert meta["output_shape"] == [1, 64, 64, 3]
+    assert meta["executable_filename"] == "executable.pjrt"
+    raw = (bundle_dir / "executable.pjrt").read_bytes()
+    assert len(raw) > 0
+    assert b"pjrt_ifrt" not in raw[:64]
+
+    with pytest.raises(ValueError, match="--polymorphic"):
+        main(
+            [
+                "export",
+                "--format",
+                "pjrt",
+                "--model",
+                str(ckpt),
+                "--output",
+                str(tmp_path / "bad_bundle"),
+                "--polymorphic",
             ]
         )

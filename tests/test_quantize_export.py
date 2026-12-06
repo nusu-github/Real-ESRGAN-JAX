@@ -1,6 +1,8 @@
 """Behavioral tests for Qwix quantization recipes, StableHLO export, and profiling."""
 
+import json
 from pathlib import Path
+from typing import Any
 
 import jax
 import jax.numpy as jnp
@@ -14,11 +16,13 @@ from realesrgan_jax.quantize import (
     W8_INT8,
     W8A8_FP8,
     W8A8_INT8,
+    PjrtBundleMetadata,
     QuantExecution,
     QuantRecipe,
     QuantScheme,
     UnsupportedQuantizationError,
     benchmark_sr_model,
+    export_pjrt_bundle,
     export_sr_model,
     load_exported,
     qat_sr_model,
@@ -27,20 +31,21 @@ from realesrgan_jax.quantize import (
     save_exported,
     trace_to,
 )
+from realesrgan_jax.types import Precision
 
 _HAS_GPU = any(d.platform == "gpu" for d in jax.devices())
 
 
-def _srvgg(scale: int = 4) -> SRVGGNetCompact:
+def _srvgg(scale: int = 4, precision: Precision = Precision.FLOAT32) -> SRVGGNetCompact:
     return SRVGGNetCompact(
-        SRVGGConfig(num_feat=16, num_conv=2, upscale=scale),  # type: ignore[arg-type]
+        SRVGGConfig(num_feat=16, num_conv=2, upscale=scale, dtype=precision),  # type: ignore[arg-type]
         rngs=nnx.Rngs(0),
     )
 
 
-def _rrdb(scale: int = 4) -> RRDBNet:
+def _rrdb(scale: int = 4, precision: Precision = Precision.FLOAT32) -> RRDBNet:
     return RRDBNet(
-        RRDBNetConfig(num_feat=16, num_block=1, num_grow_ch=8, scale=scale),  # type: ignore[arg-type]
+        RRDBNetConfig(num_feat=16, num_block=1, num_grow_ch=8, scale=scale, dtype=precision),  # type: ignore[arg-type]
         rngs=nnx.Rngs(0),
     )
 
@@ -232,6 +237,115 @@ def test_exported_fp8_ptq_model_matches_quantized_model(tmp_path: Path) -> None:
     np.testing.assert_allclose(
         np.asarray(restored.call(x)), np.asarray(qmodel(x)), atol=1e-5, rtol=1e-5
     )
+
+
+# ---------------------------------------------------------------------------
+# PJRT AOT bundle export
+# ---------------------------------------------------------------------------
+
+
+def _extract_ifrt_header(serialized: bytes) -> bytes:
+    header_len = 0
+    shift = 0
+    pos = 0
+    while True:
+        byte = serialized[pos]
+        pos += 1
+        header_len |= (byte & 0x7F) << shift
+        if not (byte & 0x80):
+            break
+        shift += 7
+    return serialized[: pos + header_len]
+
+
+@pytest.mark.parametrize(
+    ("model_name", "scale", "precision"),
+    [
+        ("srvgg", 4, Precision.FLOAT16),
+        ("rrdb", 4, Precision.FLOAT32),
+        ("rrdb", 2, Precision.FLOAT16),
+    ],
+)
+def test_pjrt_bundle_export_roundtrips_with_numerical_parity(
+    model_name: str, scale: int, precision: Precision, tmp_path: Path
+) -> None:
+    model = _MODELS[model_name](scale, precision)
+    bundle_dir = tmp_path / f"{model_name}_x{scale}_{precision.value}"
+    meta = export_pjrt_bundle(
+        model,
+        bundle_dir,
+        tile_height=16,
+        tile_width=20,
+        model_name=f"test_{model_name}",
+    )
+
+    assert isinstance(meta, PjrtBundleMetadata)
+    assert meta.model_name == f"test_{model_name}"
+    assert meta.scale == scale
+    assert meta.input_shape == (1, 16, 20, 3)
+    assert meta.output_shape == (1, 16 * scale, 20 * scale, 3)
+    assert meta.dtype == precision.value
+    assert meta.executable_filename == "executable.pjrt"
+
+    meta_path = bundle_dir / "metadata.json"
+    exec_path = bundle_dir / meta.executable_filename
+    assert meta_path.is_file()
+    assert exec_path.is_file()
+
+    meta_json = json.loads(meta_path.read_text(encoding="utf-8"))
+    assert meta_json["model_name"] == meta.model_name
+    assert meta_json["scale"] == scale
+    assert meta_json["tile_height"] == 16
+    assert meta_json["tile_width"] == 20
+    assert meta_json["channels"] == 3
+    assert meta_json["dtype"] == precision.value
+    assert meta_json["input_shape"] == [1, 16, 20, 3]
+    assert meta_json["output_shape"] == [1, 16 * scale, 20 * scale, 3]
+    assert meta_json["platform"] == meta.platform
+    assert meta_json["executable_filename"] == "executable.pjrt"
+
+    raw_pjrt = exec_path.read_bytes()
+    assert len(raw_pjrt) > 0
+    # Must be raw PJRT executable bytes (not a Python pickle or IFRT-framed blob).
+    assert not raw_pjrt.startswith(b"\x80")
+    assert b"pjrt_ifrt" not in raw_pjrt[:64]
+
+    # Round-trip the raw PJRT bytes through JAX's PJRT client by pairing them with
+    # an IFRT header from an unrelated zero-returning dummy compilation of the same
+    # signature. Parity against model(x) proves executable.pjrt embeds the weights.
+    dtype = precision.to_dtype()
+    in_spec = jax.ShapeDtypeStruct(meta.input_shape, dtype)
+    dummy_compiled: Any = (
+        jax.jit(lambda _: jnp.zeros(meta.output_shape, dtype=dtype)).lower(in_spec).compile()
+    )
+    dummy_xla = dummy_compiled._executable.xla_executable
+    ifrt_header = _extract_ifrt_header(bytes(dummy_xla.serialize()))
+    loaded = dummy_xla.client.deserialize_executable(
+        ifrt_header + raw_pjrt,
+        executable_devices=dummy_xla.local_devices(),
+    )
+
+    x = jax.random.uniform(jax.random.key(7), meta.input_shape, dtype=dtype)
+    graphdef, state = nnx.split(model)
+    expected = jax.jit(lambda s, a: nnx.merge(graphdef, s)(a))(state, x)
+    actual = loaded.execute([x])[0]
+    assert tuple(actual.shape) == meta.output_shape
+    assert actual.dtype == dtype
+    tol = 2e-3 if precision is Precision.FLOAT16 else 1e-5
+    np.testing.assert_allclose(np.asarray(actual), np.asarray(expected), atol=tol, rtol=tol)
+
+
+def test_pjrt_bundle_export_validates_inputs(tmp_path: Path) -> None:
+    with pytest.raises(ValueError, match="tile_height"):
+        export_pjrt_bundle(_srvgg(), tmp_path / "bad_size", tile_height=0, tile_width=16)
+
+    with pytest.raises(ValueError, match="divisible"):
+        export_pjrt_bundle(_rrdb(scale=2), tmp_path / "bad_mult", tile_height=15, tile_width=16)
+
+    with pytest.raises(ValueError, match="Unsupported PJRT bundle dtype"):
+        export_pjrt_bundle(
+            _srvgg(), tmp_path / "bad_dtype", tile_height=16, tile_width=16, dtype=jnp.int8
+        )
 
 
 # ---------------------------------------------------------------------------

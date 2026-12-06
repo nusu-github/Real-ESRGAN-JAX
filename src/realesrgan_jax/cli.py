@@ -34,6 +34,7 @@ from realesrgan_jax.quantize import (
     W8A8_INT8,
     QuantRecipe,
     benchmark_sr_model,
+    export_pjrt_bundle,
     export_sr_model,
     quantize_sr_model,
     quantized_param_dtypes,
@@ -61,7 +62,11 @@ _RECIPE_MAP: dict[str, QuantRecipe] = {
 }
 
 
-def _add_model_args(parser: argparse.ArgumentParser) -> None:
+def _add_model_args(
+    parser: argparse.ArgumentParser,
+    *,
+    default_precision: str | None = "float32",
+) -> None:
     """Attach shared SR model selection and local-checkpoint architecture flags."""
     parser.add_argument(
         "--model",
@@ -89,8 +94,11 @@ def _add_model_args(parser: argparse.ArgumentParser) -> None:
         "--precision",
         type=str,
         choices=("float32", "float16", "bfloat16"),
-        default="float32",
-        help="Compute floating-point precision (default: float32).",
+        default=default_precision,
+        help=(
+            "Compute floating-point precision "
+            f"(default: {default_precision or 'format-dependent'})."
+        ),
     )
     parser.add_argument(
         "--num-feat",
@@ -405,6 +413,36 @@ def _cmd_quantize(args: argparse.Namespace) -> int:
 
 
 def _cmd_export(args: argparse.Namespace) -> int:
+    if args.format == "pjrt":
+        if args.polymorphic:
+            raise ValueError("--polymorphic is only supported with --format stablehlo.")
+        if args.batch_size != 1:
+            raise ValueError(f"--batch-size must be 1 for --format pjrt, got {args.batch_size}.")
+        precision_str = args.precision if args.precision is not None else "float16"
+        height = args.height if args.height is not None else 256
+        width = args.width if args.width is not None else 256
+        args.precision = precision_str
+        model, _ = _instantiate_sr_model(args)
+        dtype = Precision(precision_str).to_dtype()
+        model_name = args.model if args.model in PRETRAINED_MODELS else Path(args.model).stem
+        meta = export_pjrt_bundle(
+            model,
+            args.output,
+            tile_height=height,
+            tile_width=width,
+            dtype=dtype,
+            model_name=model_name,
+        )
+        print(
+            f"Exported PJRT bundle to {args.output} "
+            f"(in={meta.input_shape}, out={meta.output_shape}, dtype={meta.dtype}, "
+            f"platform={meta.platform})"
+        )
+        return 0
+
+    args.precision = args.precision if args.precision is not None else "float32"
+    height = args.height if args.height is not None else 64
+    width = args.width if args.width is not None else 64
     model, _ = _instantiate_sr_model(args)
     dtype = Precision(args.precision).to_dtype()
     if args.polymorphic:
@@ -420,8 +458,8 @@ def _cmd_export(args: argparse.Namespace) -> int:
         exported = export_sr_model(
             model,
             batch_size=args.batch_size,
-            height=args.height,
-            width=args.width,
+            height=height,
+            width=width,
             dtype=dtype,
             platforms=tuple(args.platforms),
         )
@@ -516,23 +554,48 @@ def build_parser() -> argparse.ArgumentParser:
     p_q.set_defaults(handler=_cmd_quantize)
 
     # 4. export
-    p_ex = subparsers.add_parser("export", help="Serialize an SR model to StableHLO.")
-    _add_model_args(p_ex)
-    p_ex.add_argument("--output", "-o", type=Path, required=True, help="Output .stablehlo path.")
+    p_ex = subparsers.add_parser(
+        "export",
+        help="Serialize an SR model to StableHLO or a PJRT AOT bundle.",
+    )
+    _add_model_args(p_ex, default_precision=None)
+    p_ex.add_argument(
+        "--format",
+        choices=("stablehlo", "pjrt"),
+        default="stablehlo",
+        help="Export format: stablehlo file or pjrt AOT bundle directory (default: stablehlo).",
+    )
+    p_ex.add_argument(
+        "--output",
+        "-o",
+        type=Path,
+        required=True,
+        help="Output .stablehlo file path or PJRT bundle directory.",
+    )
     p_ex.add_argument("--batch-size", type=int, default=1, help="Fixed batch size.")
-    p_ex.add_argument("--height", type=int, default=64, help="Fixed input height.")
-    p_ex.add_argument("--width", type=int, default=64, help="Fixed input width.")
+    p_ex.add_argument(
+        "--height",
+        type=int,
+        default=None,
+        help="Fixed input height (default: 64 for stablehlo, 256 for pjrt).",
+    )
+    p_ex.add_argument(
+        "--width",
+        type=int,
+        default=None,
+        help="Fixed input width (default: 64 for stablehlo, 256 for pjrt).",
+    )
     p_ex.add_argument(
         "--polymorphic",
         action="store_true",
-        help="Export with symbolic batch, height, and width dimensions.",
+        help="Export with symbolic batch, height, and width dimensions (stablehlo only).",
     )
     p_ex.add_argument(
         "--platforms",
         nargs="+",
         choices=("cpu", "cuda", "rocm", "tpu"),
         default=["cpu", "cuda"],
-        help="Target lowering platforms (default: cpu cuda).",
+        help="Target lowering platforms for StableHLO export (default: cpu cuda).",
     )
     p_ex.set_defaults(handler=_cmd_export)
 
