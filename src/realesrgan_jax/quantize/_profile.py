@@ -11,6 +11,7 @@ from pathlib import Path
 import jax
 import jax.numpy as jnp
 from flax import nnx
+from jax.experimental.compilation_cache import compilation_cache as _compilation_cache
 
 from realesrgan_jax.types import PRNGKey
 
@@ -47,7 +48,10 @@ def enable_compilation_cache(cache_dir: Path | str | None = None) -> Path:
             resolved = (Path.home() / _DEFAULT_CACHE_SUBDIR).resolve()
 
     resolved.mkdir(parents=True, exist_ok=True)
-    jax.config.update("jax_compilation_cache_dir", str(resolved))
+    target_dir = str(resolved)
+    if jax.config.jax_compilation_cache_dir != target_dir:
+        _compilation_cache.reset_cache()
+    _compilation_cache.set_cache_dir(target_dir)
     jax.config.update("jax_persistent_cache_min_entry_size_bytes", -1)
     jax.config.update("jax_persistent_cache_min_compile_time_secs", 0)
     return resolved

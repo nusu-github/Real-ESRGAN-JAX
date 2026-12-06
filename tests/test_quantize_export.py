@@ -10,6 +10,7 @@ import numpy as np
 import optax
 import pytest
 from flax import nnx
+from jax.experimental.compilation_cache import compilation_cache
 
 from realesrgan_jax.models import RRDBNet, RRDBNetConfig, SRVGGConfig, SRVGGNetCompact
 from realesrgan_jax.quantize import (
@@ -465,7 +466,11 @@ def test_enable_compilation_cache_configures_jax_and_env_override(
         assert env_resolved == env_dir.resolve()
         assert env_resolved.is_dir()
         assert jax.config.jax_compilation_cache_dir == str(env_resolved)
+        out2 = jax.jit(lambda a: a * 5.0 - 1.0)(jnp.ones((4, 4), dtype=jnp.float32))
+        out2.block_until_ready()
+        assert any(env_resolved.iterdir())
     finally:
+        compilation_cache.reset_cache()
         jax.config.update("jax_compilation_cache_dir", orig_dir)
         jax.config.update("jax_persistent_cache_min_entry_size_bytes", orig_min_bytes)
         jax.config.update("jax_persistent_cache_min_compile_time_secs", orig_min_secs)
