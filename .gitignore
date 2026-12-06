@@ -26,3 +26,7 @@ _references/
 xprof_logs/
 tensorboard/
 *.log
+
+# Native Rust build artifacts
+native/realesrgan-pjrt-rs/target/
+
