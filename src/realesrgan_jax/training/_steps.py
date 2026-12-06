@@ -119,15 +119,27 @@ def synthesize_training_pair(
     key_deg, key_pool = jax.random.split(key)
     gt_in = jnp.asarray(batch["gt"], dtype=jnp.float32)
     if high_order_degradation:
-        out = second_order_degrade(
-            key_deg,
-            gt_in,
-            jnp.asarray(batch["kernel1"]),
-            jnp.asarray(batch["kernel2"]),
-            jnp.asarray(batch["sinc_kernel"]),
-            degradation,
-        )
-        lq, gt, gt_usm = out.lq, out.gt, out.gt_usm
+        k1 = jnp.asarray(batch["kernel1"])
+        k2 = jnp.asarray(batch["kernel2"])
+        sk = jnp.asarray(batch["sinc_kernel"])
+        gt_sharding = jax.typeof(gt_in).sharding
+        if gt_sharding.mesh.explicit_axes:
+
+            @jax.sharding.auto_axes(out_sharding=(gt_sharding, gt_sharding, gt_sharding))
+            def _degrade(
+                rng_key: PRNGKey,
+                gt_arr: jax.Array,
+                k1_arr: jax.Array,
+                k2_arr: jax.Array,
+                sk_arr: jax.Array,
+            ) -> tuple[jax.Array, jax.Array, jax.Array]:
+                res = second_order_degrade(rng_key, gt_arr, k1_arr, k2_arr, sk_arr, degradation)
+                return res.lq, res.gt, res.gt_usm
+
+            lq, gt, gt_usm = _degrade(key_deg, gt_in, k1, k2, sk)
+        else:
+            out = second_order_degrade(key_deg, gt_in, k1, k2, sk, degradation)
+            lq, gt, gt_usm = out.lq, out.gt, out.gt_usm
     else:
         lq, gt = jnp.asarray(batch["lq"], dtype=jnp.float32), gt_in
         gt_usm = _sharpen(gt, degradation)

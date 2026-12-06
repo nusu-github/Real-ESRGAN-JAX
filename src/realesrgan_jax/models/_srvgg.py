@@ -47,9 +47,12 @@ def pixel_shuffle(x: ImageNHWC, upscale_factor: int) -> ImageNHWC:
         raise ValueError(f"Channel count ({c_in}) must be divisible by upscale_factor**2 ({r2})")
     c_out = c_in // r2
     # (B, H, W, C_out, r_h, r_w) -> (B, H, r_h, W, r_w, C_out) -> (B, H*r, W*r, C_out)
+    # Merge one spatial axis per reshape so explicit SPMD shardings propagate cleanly.
     x_view = x.reshape(b, h, w, c_out, upscale_factor, upscale_factor)
-    return jnp.transpose(x_view, (0, 1, 4, 2, 5, 3)).reshape(
-        b, h * upscale_factor, w * upscale_factor, c_out
+    return (
+        jnp.transpose(x_view, (0, 1, 4, 2, 5, 3))
+        .reshape(b, h * upscale_factor, w, upscale_factor, c_out)
+        .reshape(b, h * upscale_factor, w * upscale_factor, c_out)
     )
 
 

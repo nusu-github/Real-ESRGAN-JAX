@@ -16,11 +16,33 @@ from realesrgan_jax.data._source import (
 from realesrgan_jax.degradation import KernelConfig, generate_degradation_kernels
 
 if TYPE_CHECKING:
-    from pathlib import Path
-
+    from etils import epath
     from numpy.typing import NDArray
 
     from realesrgan_jax.types import ScaleFactor
+
+
+def _validate_sharding_and_workers(
+    *,
+    worker_count: int,
+    worker_buffer_size: int,
+    shard_index: int | None,
+    shard_count: int | None,
+) -> None:
+    if worker_count < 0:
+        raise ValueError(f"worker_count must be >= 0, got {worker_count}.")
+    if worker_buffer_size <= 0:
+        raise ValueError(f"worker_buffer_size must be positive, got {worker_buffer_size}.")
+    if (shard_index is None) != (shard_count is None):
+        raise ValueError("shard_index and shard_count must both be set or both be None.")
+    if shard_count is not None:
+        assert shard_index is not None
+        if shard_count < 1:
+            raise ValueError(f"shard_count must be >= 1, got {shard_count}.")
+        if not 0 <= shard_index < shard_count:
+            raise ValueError(
+                f"shard_index ({shard_index}) must be in [0, shard_count={shard_count})."
+            )
 
 
 @dataclass(frozen=True)
@@ -43,11 +65,15 @@ class DatasetConfig:
         kernel_config: Blur and sinc kernel generation parameters.
         num_threads: Number of background read threads (``0`` uses Grain's default).
         prefetch_buffer_size: Prefetch queue size when ``num_threads > 0``.
+        worker_count: Number of Grain multiprocessing worker processes (``0`` disables).
+        worker_buffer_size: Per-worker prefetch buffer size when ``worker_count > 0``.
+        shard_index: Optional process/host shard index in ``[0, shard_count)``.
+        shard_count: Optional total shard count for multi-host sharding.
         include_paths: Whether to keep ``"gt_path"`` strings in yielded batches.
     """
 
-    gt_root: str | Path
-    meta_info: str | Path | None = None
+    gt_root: epath.PathLike
+    meta_info: epath.PathLike | None = None
     extensions: tuple[str, ...] = DEFAULT_IMAGE_EXTENSIONS
     crop_size: int = 400
     use_hflip: bool = True
@@ -60,6 +86,10 @@ class DatasetConfig:
     kernel_config: KernelConfig = field(default_factory=KernelConfig)
     num_threads: int = 0
     prefetch_buffer_size: int = 16
+    worker_count: int = 0
+    worker_buffer_size: int = 2
+    shard_index: int | None = None
+    shard_count: int | None = None
     include_paths: bool = False
 
     def __post_init__(self) -> None:
@@ -69,6 +99,12 @@ class DatasetConfig:
             raise ValueError(f"batch_size must be positive, got {self.batch_size}.")
         if self.num_epochs is not None and self.num_epochs <= 0:
             raise ValueError(f"num_epochs must be None or positive, got {self.num_epochs}.")
+        _validate_sharding_and_workers(
+            worker_count=self.worker_count,
+            worker_buffer_size=self.worker_buffer_size,
+            shard_index=self.shard_index,
+            shard_count=self.shard_count,
+        )
 
 
 @dataclass(frozen=True)
@@ -93,13 +129,17 @@ class PairedDatasetConfig:
         num_epochs: Number of epochs to iterate; ``None`` repeats indefinitely.
         num_threads: Number of background read threads (``0`` uses Grain's default).
         prefetch_buffer_size: Prefetch queue size when ``num_threads > 0``.
+        worker_count: Number of Grain multiprocessing worker processes (``0`` disables).
+        worker_buffer_size: Per-worker prefetch buffer size when ``worker_count > 0``.
+        shard_index: Optional process/host shard index in ``[0, shard_count)``.
+        shard_count: Optional total shard count for multi-host sharding.
         include_paths: Whether to keep ``"gt_path"`` and ``"lq_path"`` strings in batches.
     """
 
-    gt_root: str | Path
-    lq_root: str | Path
+    gt_root: epath.PathLike
+    lq_root: epath.PathLike
     scale: ScaleFactor = 4
-    meta_info: str | Path | None = None
+    meta_info: epath.PathLike | None = None
     lq_suffix: str = ""
     extensions: tuple[str, ...] = DEFAULT_IMAGE_EXTENSIONS
     gt_size: int | None = 256
@@ -112,6 +152,10 @@ class PairedDatasetConfig:
     num_epochs: int | None = None
     num_threads: int = 0
     prefetch_buffer_size: int = 16
+    worker_count: int = 0
+    worker_buffer_size: int = 2
+    shard_index: int | None = None
+    shard_count: int | None = None
     include_paths: bool = False
 
     def __post_init__(self) -> None:
@@ -123,6 +167,12 @@ class PairedDatasetConfig:
             raise ValueError(f"batch_size must be positive, got {self.batch_size}.")
         if self.num_epochs is not None and self.num_epochs <= 0:
             raise ValueError(f"num_epochs must be None or positive, got {self.num_epochs}.")
+        _validate_sharding_and_workers(
+            worker_count=self.worker_count,
+            worker_buffer_size=self.worker_buffer_size,
+            shard_index=self.shard_index,
+            shard_count=self.shard_count,
+        )
 
 
 def _augment_hwc(
@@ -290,6 +340,8 @@ def build_realesrgan_dataset(config: DatasetConfig) -> grain.IterDataset:
         ds = ds.shuffle()
     if config.num_epochs != 1:
         ds = ds.repeat(num_epochs=config.num_epochs)
+    if config.shard_index is not None and config.shard_count is not None:
+        ds = ds.slice(slice(config.shard_index, None, config.shard_count))
     ds = ds.random_map(_RealESRGANRandomTransform(config))
     ds = ds.batch(batch_size=config.batch_size, drop_remainder=config.drop_remainder)
 
@@ -301,7 +353,15 @@ def build_realesrgan_dataset(config: DatasetConfig) -> grain.IterDataset:
         if config.num_threads > 0
         else None
     )
-    return ds.to_iter_dataset(read_options=read_options)
+    iter_ds = ds.to_iter_dataset(read_options=read_options)
+    if config.worker_count > 0:
+        iter_ds = iter_ds.mp_prefetch(
+            grain.MultiprocessingOptions(
+                num_workers=config.worker_count,
+                per_worker_buffer_size=config.worker_buffer_size,
+            )
+        )
+    return iter_ds
 
 
 def build_paired_dataset(config: PairedDatasetConfig) -> grain.IterDataset:
@@ -325,6 +385,8 @@ def build_paired_dataset(config: PairedDatasetConfig) -> grain.IterDataset:
         ds = ds.shuffle()
     if config.num_epochs != 1:
         ds = ds.repeat(num_epochs=config.num_epochs)
+    if config.shard_index is not None and config.shard_count is not None:
+        ds = ds.slice(slice(config.shard_index, None, config.shard_count))
     ds = ds.random_map(_PairedRandomTransform(config))
     ds = ds.batch(batch_size=config.batch_size, drop_remainder=config.drop_remainder)
 
@@ -336,4 +398,12 @@ def build_paired_dataset(config: PairedDatasetConfig) -> grain.IterDataset:
         if config.num_threads > 0
         else None
     )
-    return ds.to_iter_dataset(read_options=read_options)
+    iter_ds = ds.to_iter_dataset(read_options=read_options)
+    if config.worker_count > 0:
+        iter_ds = iter_ds.mp_prefetch(
+            grain.MultiprocessingOptions(
+                num_workers=config.worker_count,
+                per_worker_buffer_size=config.worker_buffer_size,
+            )
+        )
+    return iter_ds

@@ -8,10 +8,13 @@ import jax.numpy as jnp
 import numpy as np
 import optax
 import orbax.checkpoint as ocp
+import pytest
 import qwix
 from flax import nnx
 
 from realesrgan_jax.types import Precision
+
+_HAS_GPU = any(d.platform == "gpu" for d in jax.devices())
 
 
 class _TinyResidualBlock(nnx.Module):
@@ -31,9 +34,9 @@ class _TinyResidualBlock(nnx.Module):
         return x + 0.1 * h
 
 
-def test_jax_gpu_execution_and_precision_types() -> None:
+def test_jax_execution_and_precision_types() -> None:
     devices = jax.devices()
-    assert devices[0].platform == "gpu"
+    assert devices
 
     @jax.jit
     def conv_nhwc(x: jax.Array, w: jax.Array) -> jax.Array:
@@ -59,8 +62,14 @@ def test_jax_gpu_execution_and_precision_types() -> None:
         y = conv_nhwc(x, w)
         assert y.shape == (2, 16, 16, 4)
         assert y.dtype == dtype
-        assert y.device.platform == "gpu"
+        assert y.device.platform == devices[0].platform
         assert bool(jnp.all(jnp.isfinite(y)))
+
+
+@pytest.mark.gpu
+@pytest.mark.skipif(not _HAS_GPU, reason="requires a GPU backend")
+def test_jax_gpu_backend_available() -> None:
+    assert jax.devices()[0].platform == "gpu"
 
 
 def test_flax_nnx_and_optax_training_reduces_loss() -> None:

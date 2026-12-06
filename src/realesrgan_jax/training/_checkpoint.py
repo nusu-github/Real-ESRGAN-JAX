@@ -3,29 +3,30 @@
 from __future__ import annotations
 
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Self
+from typing import TYPE_CHECKING, Any, Self, cast
 
-import grain
-import orbax.checkpoint as ocp
+import jax
+import orbax.checkpoint.experimental.v1 as ocp_v1
 
 if TYPE_CHECKING:
     from types import TracebackType
 
+    import grain
+
     from realesrgan_jax.training._config import CheckpointConfig
     from realesrgan_jax.training._state import TrainState
 
-_META = "meta"
 _DATA_ITER = "data_iter"
 
 
 class TrainingCheckpointer:
-    """Save and restore full training state with ``orbax.checkpoint.CheckpointManager``.
+    """Save and restore full training state with Orbax v1 ``Checkpointer``.
 
-    Every checkpoint is one ``ocp.args.Composite`` holding the networks,
-    optimizer states, EMA, training-pair pool, step metadata, and (optionally)
-    the Grain dataset-iterator position, so a restored run continues exactly
-    where it stopped. Array data is written asynchronously when
-    ``config.async_save`` is set; each checkpoint is finalized atomically.
+    Every checkpoint stores the networks, optimizer states, EMA, training-pair
+    pool, and (optionally) the Grain dataset-iterator position as named Orbax v1
+    checkpointables alongside step/stage ``custom_metadata``, so a restored run
+    continues exactly where it stopped. Array data is written asynchronously
+    using OCDBT/Zarr3 when configured; each checkpoint is committed atomically.
 
     Use as a context manager, or call :meth:`close` when done.
 
@@ -36,26 +37,46 @@ class TrainingCheckpointer:
 
     def __init__(self, config: CheckpointConfig) -> None:
         self.config = config
-        options = ocp.CheckpointManagerOptions(
-            save_interval_steps=config.save_interval_steps,
-            max_to_keep=config.max_to_keep,
-            enable_async_checkpointing=config.async_save,
-            create=True,
+        root = Path(config.directory).absolute()
+        root.mkdir(parents=True, exist_ok=True)
+        context = ocp_v1.Context(
+            array_options=ocp_v1.options.ArrayOptions(
+                saving=ocp_v1.options.ArrayOptions.Saving(
+                    use_ocdbt=config.use_ocdbt,
+                    use_zarr3=config.use_zarr3,
+                )
+            )
         )
-        self._manager = ocp.CheckpointManager(Path(config.directory).absolute(), options=options)
+        save_policy = cast(
+            "ocp_v1.training.save_decision_policies.SaveDecisionPolicy",
+            ocp_v1.training.save_decision_policies.FixedIntervalPolicy(config.save_interval_steps),
+        )
+        preserve_policy = cast(
+            "ocp_v1.training.preservation_policies.PreservationPolicy",
+            ocp_v1.training.preservation_policies.LatestN(config.max_to_keep)
+            if config.max_to_keep is not None
+            else ocp_v1.training.preservation_policies.PreserveAll(),
+        )
+        self._checkpointer = ocp_v1.training.Checkpointer(
+            str(root),
+            context=context,
+            save_decision_policy=save_policy,
+            preservation_policy=preserve_policy,
+        )
 
     @property
     def directory(self) -> Path:
         """Root checkpoint directory."""
-        return Path(self._manager.directory)
+        return Path(self._checkpointer.directory)
 
     def latest_step(self) -> int | None:
         """Most recent finalized checkpoint step, or ``None`` if there is none."""
-        return self._manager.latest_step()
+        latest = self._checkpointer.latest
+        return None if latest is None else latest.step
 
     def all_steps(self) -> list[int]:
         """All retained checkpoint steps in ascending order."""
-        return sorted(self._manager.all_steps())
+        return sorted(ckpt.step for ckpt in self._checkpointer.checkpoints)
 
     def save(
         self,
@@ -81,13 +102,26 @@ class TrainingCheckpointer:
         """
         if not force and step % self.config.save_interval_steps != 0:
             return False
-        args: dict[str, Any] = {
-            name: ocp.args.StandardSave(tree) for name, tree in state.checkpoint_items().items()
-        }
-        args[_META] = ocp.args.JsonSave({"step": int(step), "stage": state.stage})
+        checkpointables: dict[str, Any] = dict(state.checkpoint_items())
         if data_iterator is not None:
-            args[_DATA_ITER] = grain.checkpoint.CheckpointSave(data_iterator)
-        return self._manager.save(step, args=ocp.args.Composite(**args), force=force)
+            checkpointables[_DATA_ITER] = data_iterator
+        custom_metadata: dict[str, Any] = {"step": step, "stage": state.stage}
+        if self.config.async_save:
+            response = self._checkpointer.save_checkpointables_async(
+                step,
+                checkpointables,
+                force=force,
+                overwrite=True,
+                custom_metadata=custom_metadata,
+            )
+            return response is not None
+        return self._checkpointer.save_checkpointables(
+            step,
+            checkpointables,
+            force=force,
+            overwrite=True,
+            custom_metadata=custom_metadata,
+        )
 
     def restore(
         self,
@@ -117,33 +151,56 @@ class TrainingCheckpointer:
         target = self.latest_step() if step is None else step
         if target is None:
             raise FileNotFoundError(f"No checkpoint found in '{self.directory}'")
-
-        meta = self._manager.restore(
-            target, args=ocp.args.Composite(**{_META: ocp.args.JsonRestore()})
-        )[_META]
-        if meta.get("stage") != state.stage:
-            raise ValueError(
-                f"Checkpoint {target} is for stage '{meta.get('stage')}', not '{state.stage}'"
-            )
+        entry = next((c for c in self._checkpointer.checkpoints if c.step == target), None)
+        if entry is None:
+            raise FileNotFoundError(f"Checkpoint step {target} not found in '{self.directory}'")
 
         templates = state.checkpoint_items()
-        args: dict[str, Any] = {
-            name: ocp.args.StandardRestore(tree) for name, tree in templates.items()
+        meta_key = next(iter(templates))
+        ckpt_meta = ocp_v1.metadata(entry.path, checkpointable_name=meta_key)
+        custom_meta = (
+            ckpt_meta.custom_metadata if isinstance(ckpt_meta.custom_metadata, dict) else {}
+        )
+        saved_stage = custom_meta.get("stage")
+        if saved_stage != state.stage:
+            raise ValueError(
+                f"Checkpoint {target} is for stage '{saved_stage}', not '{state.stage}'"
+            )
+
+        abstract_checkpointables: dict[str, Any] = {
+            name: jax.tree.map(
+                lambda leaf: (
+                    jax.ShapeDtypeStruct(leaf.shape, leaf.dtype, sharding=leaf.sharding)
+                    if isinstance(leaf, jax.Array)
+                    else leaf
+                ),
+                tree,
+            )
+            for name, tree in templates.items()
         }
         if data_iterator is not None:
-            args[_DATA_ITER] = grain.checkpoint.CheckpointRestore(data_iterator)
-        restored = self._manager.restore(target, args=ocp.args.Composite(**args))
+            abstract_checkpointables[_DATA_ITER] = data_iterator
+
+        restored = self._checkpointer.load_checkpointables(
+            target,
+            abstract_checkpointables=abstract_checkpointables,
+        )
         state.load_checkpoint_items({name: restored[name] for name in templates})
-        state.step = int(meta["step"])
+        saved_step = custom_meta.get("step")
+        state.step = (
+            saved_step
+            if isinstance(saved_step, int) and not isinstance(saved_step, bool)
+            else target
+        )
         return state.step
 
     def wait_until_finished(self) -> None:
         """Block until all pending asynchronous saves are finalized."""
-        self._manager.wait_until_finished()
+        self._checkpointer.wait()
 
     def close(self) -> None:
         """Finish pending saves and release resources."""
-        self._manager.close()
+        self._checkpointer.close()
 
     def __enter__(self) -> Self:
         return self

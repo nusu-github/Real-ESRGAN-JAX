@@ -2,10 +2,10 @@
 
 from __future__ import annotations
 
-from pathlib import Path
 from typing import TYPE_CHECKING
 
 import numpy as np
+from etils import epath
 from PIL import Image
 
 if TYPE_CHECKING:
@@ -24,17 +24,25 @@ DEFAULT_IMAGE_EXTENSIONS: tuple[str, ...] = (
 )
 
 
-def _load_rgb_float32(path: Path) -> NDArray[np.float32]:
+def _load_rgb_float32(path: epath.Path) -> NDArray[np.float32]:
     """Load an image file as a contiguous RGB ``float32`` array in ``[0, 1]``."""
-    with Image.open(path) as img:
+    with path.open("rb") as fin, Image.open(fin) as img:
         rgb = img.convert("RGB")
         arr = np.asarray(rgb, dtype=np.float32) / 255.0
     return np.ascontiguousarray(arr, dtype=np.float32)
 
 
-def _scan_image_files(root: Path, extensions: Sequence[str]) -> list[Path]:
+def _scan_image_files(root: epath.Path, extensions: Sequence[str]) -> list[epath.Path]:
     ext_set = {ext.lower() for ext in extensions}
-    files = [p for p in root.rglob("*") if p.is_file() and p.suffix.lower() in ext_set]
+    files: list[epath.Path] = []
+    stack = [root]
+    while stack:
+        current = stack.pop()
+        for entry in current.iterdir():
+            if entry.is_dir():
+                stack.append(entry)
+            elif entry.suffix.lower() in ext_set and entry.is_file():
+                files.append(entry)
     files.sort(key=lambda p: p.relative_to(root).as_posix())
     return files
 
@@ -49,13 +57,13 @@ class ImageDirectorySource:
 
     def __init__(
         self,
-        root: str | Path,
+        root: epath.PathLike,
         *,
-        meta_info: str | Path | None = None,
+        meta_info: epath.PathLike | None = None,
         extensions: Sequence[str] = DEFAULT_IMAGE_EXTENSIONS,
     ) -> None:
-        self._root = Path(root)
-        self._meta_info = Path(meta_info) if meta_info is not None else None
+        self._root = epath.Path(root)
+        self._meta_info = epath.Path(meta_info) if meta_info is not None else None
         self._extensions = tuple(extensions)
 
         if not self._root.exists():
@@ -64,7 +72,7 @@ class ImageDirectorySource:
         if self._meta_info is not None:
             if not self._meta_info.is_file():
                 raise FileNotFoundError(f"Meta-info file does not exist: {self._meta_info}")
-            paths: list[Path] = []
+            paths: list[epath.Path] = []
             with self._meta_info.open("r", encoding="utf-8") as fin:
                 for raw_line in fin:
                     stripped = raw_line.strip()
@@ -80,7 +88,7 @@ class ImageDirectorySource:
             raise ValueError(f"No images found under {self._root}.")
 
     @property
-    def paths(self) -> tuple[Path, ...]:
+    def paths(self) -> tuple[epath.Path, ...]:
         """Ordered tuple of resolved image paths."""
         return tuple(self._paths)
 
@@ -118,16 +126,16 @@ class PairedImageSource:
 
     def __init__(
         self,
-        gt_root: str | Path,
-        lq_root: str | Path,
+        gt_root: epath.PathLike,
+        lq_root: epath.PathLike,
         *,
-        meta_info: str | Path | None = None,
+        meta_info: epath.PathLike | None = None,
         lq_suffix: str = "",
         extensions: Sequence[str] = DEFAULT_IMAGE_EXTENSIONS,
     ) -> None:
-        self._gt_root = Path(gt_root)
-        self._lq_root = Path(lq_root)
-        self._meta_info = Path(meta_info) if meta_info is not None else None
+        self._gt_root = epath.Path(gt_root)
+        self._lq_root = epath.Path(lq_root)
+        self._meta_info = epath.Path(meta_info) if meta_info is not None else None
         self._lq_suffix = lq_suffix
         self._extensions = tuple(extensions)
 
@@ -139,7 +147,7 @@ class PairedImageSource:
         if self._meta_info is not None:
             if not self._meta_info.is_file():
                 raise FileNotFoundError(f"Meta-info file does not exist: {self._meta_info}")
-            pairs: list[tuple[Path, Path]] = []
+            pairs: list[tuple[epath.Path, epath.Path]] = []
             with self._meta_info.open("r", encoding="utf-8") as fin:
                 for raw_line in fin:
                     stripped = raw_line.strip()
@@ -153,7 +161,7 @@ class PairedImageSource:
         else:
             gt_files = _scan_image_files(self._gt_root, self._extensions)
             lq_files = _scan_image_files(self._lq_root, self._extensions)
-            lq_by_key: dict[str, Path] = {}
+            lq_by_key: dict[str, epath.Path] = {}
             for lq_path in lq_files:
                 rel = lq_path.relative_to(self._lq_root)
                 stem = rel.stem
@@ -179,7 +187,7 @@ class PairedImageSource:
             )
 
     @property
-    def pairs(self) -> tuple[tuple[Path, Path], ...]:
+    def pairs(self) -> tuple[tuple[epath.Path, epath.Path], ...]:
         """Ordered tuple of ``(gt_path, lq_path)`` pairs."""
         return tuple(self._pairs)
 

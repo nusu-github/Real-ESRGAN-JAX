@@ -74,7 +74,7 @@ class TestRRDBNet:
             num_grow_ch=4,
         )
         model = RRDBNet(cfg, rngs=nnx.Rngs(0))
-        x = jax.random.uniform(jax.random.PRNGKey(1), (2, 8, 12, 3), dtype=jnp.float32)
+        x = jax.random.uniform(jax.random.key(1), (2, 8, 12, 3), dtype=jnp.float32)
 
         eager_out = model(x)
         assert eager_out.shape == (2, 8 * scale, 12 * scale, 3)
@@ -105,7 +105,7 @@ class TestRRDBNet:
             state = nnx.state(block)
             nnx.update(block, jax.tree.map(jnp.zeros_like, state))
 
-        x = jax.random.normal(jax.random.PRNGKey(42), (1, 6, 6, 8))
+        x = jax.random.normal(jax.random.key(42), (1, 6, 6, 8))
         # Zeroed RDB: 0 * 0.2 + x == x.
         np.testing.assert_allclose(rdb(x), x, atol=1e-6)
         # Zeroed RRDB: three identity RDBs followed by out * 0.2 + x == 1.2 * x.
@@ -115,7 +115,7 @@ class TestRRDBNet:
         base = RRDBNetConfig(scale=4, num_feat=8, num_block=2, num_grow_ch=4)
         plain = RRDBNet(base, rngs=nnx.Rngs(0))
         remat = RRDBNet(dataclasses.replace(base, remat=True), rngs=nnx.Rngs(0))
-        x = jax.random.uniform(jax.random.PRNGKey(3), (1, 6, 6, 3))
+        x = jax.random.uniform(jax.random.key(3), (1, 6, 6, 3))
 
         def loss_fn(m: RRDBNet) -> jax.Array:
             return jnp.mean(m(x) ** 2)
@@ -148,6 +148,101 @@ class TestRRDBNet:
         assert out.dtype == jnp.bfloat16
         assert model.conv_first.kernel[...].dtype == jnp.float32
 
+    @pytest.mark.parametrize("remat", [False, True])
+    def test_scan_body_matches_list_forward_and_gradients(self, remat: bool) -> None:
+        from realesrgan_jax.weights import load_rrdbnet_weights
+
+        num_block = 4
+        rng = np.random.default_rng(19)
+        sd: dict[str, np.ndarray] = {
+            "conv_first.weight": rng.standard_normal((8, 3, 3, 3)).astype(np.float32) * 0.1,
+            "conv_first.bias": rng.standard_normal((8,)).astype(np.float32) * 0.1,
+            "conv_body.weight": rng.standard_normal((8, 8, 3, 3)).astype(np.float32) * 0.1,
+            "conv_body.bias": rng.standard_normal((8,)).astype(np.float32) * 0.1,
+            "conv_up1.weight": rng.standard_normal((8, 8, 3, 3)).astype(np.float32) * 0.1,
+            "conv_up1.bias": rng.standard_normal((8,)).astype(np.float32) * 0.1,
+            "conv_up2.weight": rng.standard_normal((8, 8, 3, 3)).astype(np.float32) * 0.1,
+            "conv_up2.bias": rng.standard_normal((8,)).astype(np.float32) * 0.1,
+            "conv_hr.weight": rng.standard_normal((8, 8, 3, 3)).astype(np.float32) * 0.1,
+            "conv_hr.bias": rng.standard_normal((8,)).astype(np.float32) * 0.1,
+            "conv_last.weight": rng.standard_normal((3, 8, 3, 3)).astype(np.float32) * 0.1,
+            "conv_last.bias": rng.standard_normal((3,)).astype(np.float32) * 0.1,
+        }
+        in_ch_list = [8, 12, 16, 20, 24]
+        out_ch_list = [4, 4, 4, 4, 8]
+        for idx in range(num_block):
+            for rdb in ("rdb1", "rdb2", "rdb3"):
+                for c_idx, (ic, oc) in enumerate(
+                    zip(in_ch_list, out_ch_list, strict=True), start=1
+                ):
+                    sd[f"body.{idx}.{rdb}.conv{c_idx}.weight"] = (
+                        rng.standard_normal((oc, ic, 3, 3)).astype(np.float32) * 0.05
+                    )
+                    sd[f"body.{idx}.{rdb}.conv{c_idx}.bias"] = (
+                        rng.standard_normal((oc,)).astype(np.float32) * 0.05
+                    )
+
+        plain = RRDBNet(
+            RRDBNetConfig(scale=4, num_feat=8, num_block=num_block, num_grow_ch=4, remat=remat),
+            rngs=nnx.Rngs(0),
+        )
+        scanned = RRDBNet(
+            RRDBNetConfig(
+                scale=4, num_feat=8, num_block=num_block, num_grow_ch=4, remat=remat, scan_body=True
+            ),
+            rngs=nnx.Rngs(1),
+        )
+        load_rrdbnet_weights(plain, sd)
+        load_rrdbnet_weights(scanned, sd)
+
+        x = jax.random.uniform(jax.random.key(7), (1, 8, 8, 3))
+        out_plain = plain(x)
+        out_scanned = scanned(x)
+        np.testing.assert_allclose(out_scanned, out_plain, atol=1e-5, rtol=1e-5)
+
+        @nnx.jit
+        def value_and_grad(m: RRDBNet) -> tuple[jax.Array, nnx.State]:
+            def loss_fn(net: RRDBNet) -> jax.Array:
+                return jnp.mean(net(x) ** 2)
+
+            return nnx.value_and_grad(loss_fn)(m)
+
+        loss_p, grads_p = value_and_grad(plain)
+        loss_s, grads_s = value_and_grad(scanned)
+        np.testing.assert_allclose(loss_s, loss_p, rtol=1e-5, atol=1e-6)
+
+        flat_p = dict(nnx.to_flat_state(grads_p))
+        flat_s = dict(nnx.to_flat_state(grads_s))
+        for path, g_arr in flat_p.items():
+            if path[0] == "body":
+                block_idx = path[1]
+                assert isinstance(block_idx, int)
+                scan_path = ("body", *path[2:])
+                np.testing.assert_allclose(
+                    np.asarray(flat_s[scan_path])[block_idx],
+                    np.asarray(g_arr),
+                    rtol=1e-4,
+                    atol=1e-6,
+                )
+            else:
+                np.testing.assert_allclose(
+                    np.asarray(flat_s[path]), np.asarray(g_arr), rtol=1e-4, atol=1e-6
+                )
+
+        if not remat:
+
+            @nnx.jit
+            def jit_fwd(m: RRDBNet, inp: jax.Array) -> jax.Array:
+                return m(inp)
+
+            hlo_plain = jit_fwd.lower(plain, x).compile().as_text()
+            hlo_scan = jit_fwd.lower(scanned, x).compile().as_text()
+            assert hlo_plain is not None
+            assert hlo_scan is not None
+            convs_plain = sum("convolution(" in line for line in hlo_plain.splitlines())
+            convs_scan = sum("convolution(" in line for line in hlo_scan.splitlines())
+            assert convs_scan < convs_plain
+
 
 class TestSRVGGNetCompact:
     @pytest.mark.parametrize(
@@ -165,7 +260,7 @@ class TestSRVGGNetCompact:
             act_type=act_type,
         )
         model = SRVGGNetCompact(cfg, rngs=nnx.Rngs(3))
-        x = jax.random.uniform(jax.random.PRNGKey(4), (2, 6, 8, 3))
+        x = jax.random.uniform(jax.random.key(4), (2, 6, 8, 3))
 
         out = model(x)
         assert out.shape == (2, 6 * upscale, 8 * upscale, 3)
@@ -192,7 +287,7 @@ class TestSRVGGNetCompact:
         for dtype in (jnp.float32, jnp.float16, jnp.bfloat16):
             p = PReLU(num_parameters=4, dtype=dtype, param_dtype=jnp.float32)
             p.weight[...] = jnp.array([-0.3, 0.0, 0.25, 1.5], dtype=jnp.float32)
-            inp = jax.random.normal(jax.random.PRNGKey(11), (1, 4, 4, 4), dtype=dtype)
+            inp = jax.random.normal(jax.random.key(11), (1, 4, 4, 4), dtype=dtype)
             out = p(inp)
             assert out.dtype == dtype
             ref = jnp.where(inp >= 0, inp, inp * p.weight[...].astype(dtype))
@@ -204,7 +299,7 @@ class TestSRVGGNetCompact:
         state = nnx.state(model)
         nnx.update(model, jax.tree.map(jnp.zeros_like, state))
 
-        x = jax.random.uniform(jax.random.PRNGKey(7), (1, 4, 5, 3))
+        x = jax.random.uniform(jax.random.key(7), (1, 4, 5, 3))
         out = model(x)
         expected = jnp.repeat(jnp.repeat(x, 4, axis=1), 4, axis=2)
         np.testing.assert_allclose(out, expected, atol=1e-6)
@@ -235,11 +330,11 @@ class TestSpectralNormAndDiscriminator:
             rngs=nnx.Rngs(10),
         )
         # Perturb kernel so another power iteration changes u and v.
-        layer.kernel[...] = jax.random.normal(jax.random.PRNGKey(99), layer.kernel[...].shape)
+        layer.kernel[...] = jax.random.normal(jax.random.key(99), layer.kernel[...].shape)
         u_before = np.asarray(layer.u[...]).copy()
         v_before = np.asarray(layer.v[...]).copy()
 
-        x = jax.random.normal(jax.random.PRNGKey(1), (1, 8, 8, 4))
+        x = jax.random.normal(jax.random.key(1), (1, 8, 8, 4))
         _ = layer(x, update_stats=False)
         np.testing.assert_array_equal(np.asarray(layer.u[...]), u_before)
         np.testing.assert_array_equal(np.asarray(layer.v[...]), v_before)
@@ -255,7 +350,7 @@ class TestSpectralNormAndDiscriminator:
             skip_connection=skip_connection,
         )
         disc = UNetDiscriminatorSN(cfg, rngs=nnx.Rngs(0))
-        x = jax.random.uniform(jax.random.PRNGKey(2), (2, 32, 32, 3))
+        x = jax.random.uniform(jax.random.key(2), (2, 32, 32, 3))
 
         @nnx.jit
         def train_step(model: UNetDiscriminatorSN, inp: jax.Array) -> tuple[jax.Array, nnx.State]:
@@ -285,7 +380,7 @@ class TestVGG19FeatureExtractor:
         assert "conv4_1" not in vgg.convs
         assert "conv5_4" not in vgg.convs
 
-        x = jax.random.uniform(jax.random.PRNGKey(5), (1, 32, 32, 3))
+        x = jax.random.uniform(jax.random.key(5), (1, 32, 32, 3))
         feats = vgg(x)
         assert set(feats.keys()) == {"conv1_2", "conv2_2", "conv3_4"}
         assert feats["conv1_2"].shape == (1, 32, 32, 64)
@@ -310,7 +405,7 @@ class TestVGG19FeatureExtractor:
         vgg_01 = VGG19FeatureExtractor(cfg_01, rngs=nnx.Rngs(0))
         vgg_m11 = VGG19FeatureExtractor(cfg_m11, rngs=nnx.Rngs(0))
 
-        x_01 = jax.random.uniform(jax.random.PRNGKey(8), (1, 16, 16, 3))
+        x_01 = jax.random.uniform(jax.random.key(8), (1, 16, 16, 3))
         x_m11 = x_01 * 2.0 - 1.0
         out_01 = vgg_01(x_01)
         out_m11 = vgg_m11(x_m11)

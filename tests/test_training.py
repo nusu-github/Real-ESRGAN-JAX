@@ -26,11 +26,13 @@ from realesrgan_jax.training import (
     CheckpointConfig,
     EMAConfig,
     OptimizerConfig,
+    OptimizerType,
     PerceptualLossConfig,
     RealESRGANState,
     RealESRGANTrainConfig,
     RealESRNetState,
     RealESRNetTrainConfig,
+    ScheduleType,
     TrainingCheckpointer,
     TrainingPair,
     create_data_parallel_sharding,
@@ -157,6 +159,9 @@ class TestConfigs:
         assert [t for t in range(1, 10) if cfg.updates_generator(t)] == [4, 6, 8]
 
     def test_load_official_yaml_recipes(self) -> None:
+        if not _OPTIONS.is_dir():
+            pytest.skip("upstream _references/Real-ESRGAN/options not present")
+
         net = load_train_config(_OPTIONS / "train_realesrnet_x4plus.yml", checkpoint_dir="ck")
         assert isinstance(net, RealESRNetTrainConfig)
         assert isinstance(net.net_g, RRDBNetConfig)
@@ -182,6 +187,145 @@ class TestConfigs:
 
         with pytest.raises(ValueError, match="model_type"):
             load_train_config({"model_type": "SRModel"})
+
+    def test_optimizer_adamw_cosine_warmup_and_grad_accum(self) -> None:
+        # AdamW decouples weight decay cleanly (-lr * wd * w) even when gradient is zero.
+        adamw_cfg = OptimizerConfig(
+            learning_rate=0.1,
+            weight_decay=0.2,
+            optimizer_type=OptimizerType.ADAMW,
+            schedule_type=ScheduleType.COSINE,
+            warmup_steps=2,
+            decay_steps=6,
+            min_lr_ratio=0.1,
+        )
+        sched = adamw_cfg.schedule()
+        assert float(jnp.asarray(sched(0))) == pytest.approx(0.0)
+        assert float(jnp.asarray(sched(1))) == pytest.approx(0.05)
+        assert float(jnp.asarray(sched(2))) == pytest.approx(0.1)
+        assert float(jnp.asarray(sched(6))) == pytest.approx(0.01)
+
+        cos_no_warmup = OptimizerConfig(
+            learning_rate=0.1,
+            schedule_type=ScheduleType.COSINE,
+            decay_steps=4,
+            min_lr_ratio=0.2,
+        )
+        assert float(jnp.asarray(cos_no_warmup.schedule()(0))) == pytest.approx(0.1)
+        assert float(jnp.asarray(cos_no_warmup.schedule()(4))) == pytest.approx(0.02)
+
+        ms_warmup = OptimizerConfig(
+            learning_rate=1e-2,
+            milestones=(4,),
+            gamma=0.5,
+            warmup_steps=2,
+        )
+        assert [float(jnp.asarray(ms_warmup.schedule()(i))) for i in range(6)] == pytest.approx(
+            [0.0, 5e-3, 1e-2, 1e-2, 5e-3, 5e-3]
+        )
+
+        params = {"w": jnp.array([2.0, -4.0])}
+        tx = OptimizerConfig(
+            learning_rate=0.1,
+            weight_decay=0.5,
+            optimizer_type=OptimizerType.ADAMW,
+        ).build()
+        upd, _ = tx.update({"w": jnp.zeros((2,))}, tx.init(params), params)
+        assert isinstance(upd, dict)
+        assert isinstance(upd["w"], jax.Array)
+        # -lr * (0_adam + wd * params) = -0.1 * 0.5 * [2, -4] = [-0.1, 0.2]
+        np.testing.assert_allclose(np.asarray(upd["w"]), np.array([-0.1, 0.2]), rtol=1e-5)
+
+        accum = OptimizerConfig(learning_rate=0.1, grad_accum_steps=2).build()
+        st = accum.init(params)
+        u0, st = accum.update({"w": jnp.ones((2,))}, st, params)
+        u1, _ = accum.update({"w": jnp.ones((2,))}, st, params)
+        assert isinstance(u0, dict)
+        assert isinstance(u1, dict)
+        assert isinstance(u1["w"], jax.Array)
+        np.testing.assert_allclose(np.asarray(u0["w"]), 0.0)
+        assert float(jnp.max(jnp.abs(u1["w"]))) > 0.0
+
+        with pytest.raises(ValueError, match="decay_steps"):
+            OptimizerConfig(schedule_type=ScheduleType.COSINE)
+        with pytest.raises(ValueError, match="warmup_steps"):
+            OptimizerConfig(milestones=(2,), warmup_steps=2)
+
+    def test_load_train_config_inline_recipes_and_modern_options(self) -> None:
+        net_cfg = load_train_config(
+            {
+                "model_type": "RealESRNetModel",
+                "scale": 4,
+                "manual_seed": 5,
+                "gt_size": 64,
+                "queue_size": 8,
+                "network_g": {
+                    "type": "RRDBNet",
+                    "num_feat": 16,
+                    "num_block": 4,
+                    "num_grow_ch": 8,
+                    "remat": True,
+                    "scan_body": True,
+                },
+                "train": {
+                    "optim_g": {
+                        "type": "AdamW",
+                        "lr": 1e-3,
+                        "weight_decay": 1e-4,
+                        "grad_accum_steps": 2,
+                    },
+                    "scheduler": {
+                        "type": "CosineAnnealingLR",
+                        "T_max": 100,
+                        "eta_min": 1e-5,
+                        "warmup_steps": 10,
+                    },
+                    "total_iter": 100,
+                },
+            },
+            checkpoint_dir="ck_inline",
+        )
+        assert isinstance(net_cfg, RealESRNetTrainConfig)
+        assert isinstance(net_cfg.net_g, RRDBNetConfig)
+        assert net_cfg.net_g.remat is True
+        assert net_cfg.net_g.scan_body is True
+        assert net_cfg.optim_g.optimizer_type == OptimizerType.ADAMW
+        assert net_cfg.optim_g.schedule_type == ScheduleType.COSINE
+        assert net_cfg.optim_g.warmup_steps == 10
+        assert net_cfg.optim_g.decay_steps == 100
+        assert net_cfg.optim_g.min_lr_ratio == pytest.approx(0.01)
+        assert net_cfg.optim_g.grad_accum_steps == 2
+        assert net_cfg.checkpoint is not None
+        assert net_cfg.checkpoint.save_interval_steps == 5000
+
+        gan_cfg = load_train_config(
+            {
+                "model_type": "RealESRGANModel",
+                "scale": 2,
+                "gt_size": 64,
+                "network_g": {"type": "RRDBNet", "num_feat": 8, "num_block": 2, "num_grow_ch": 4},
+                "network_d": {"type": "UNetDiscriminatorSN", "num_feat": 8},
+                "train": {
+                    "optim_g": {"type": "Adam", "lr": 1e-4},
+                    "optim_d": {"type": "Adam", "lr": 1e-4},
+                    "scheduler": {"type": "MultiStepLR", "milestones": [50], "gamma": 0.5},
+                    "total_iter": 100,
+                },
+            }
+        )
+        assert isinstance(gan_cfg, RealESRGANTrainConfig)
+        assert gan_cfg.scale == 2
+
+        with pytest.raises(ValueError, match="optimizer type"):
+            load_train_config(
+                {"model_type": "RealESRNetModel", "train": {"optim_g": {"type": "SGD"}}}
+            )
+        with pytest.raises(ValueError, match="scheduler type"):
+            load_train_config(
+                {"model_type": "RealESRNetModel", "train": {"scheduler": {"type": "StepLR"}}}
+            )
+        with pytest.raises(ValueError, match="model_type"):
+            load_train_config({"model_type": "Unknown"})
 
 
 class TestEMA:
@@ -213,7 +357,7 @@ class TestRealESRNet:
     def test_l1_training_reduces_loss_and_ema_follows_generator(self, image_dir: Path) -> None:
         state = RealESRNetState.create(_ESRNET, rngs=nnx.Rngs(0))
         batch = {k: jnp.asarray(v) for k, v in next(_iterator(image_dir)).items()}
-        key = jax.random.PRNGKey(3)
+        key = jax.random.key(3)
 
         losses = []
         for _ in range(25):
@@ -322,10 +466,10 @@ class TestRealESRGAN:
         )
         net_state = RealESRNetState.create(net_cfg, rngs=nnx.Rngs(0))
         batch = {
-            "lq": jax.random.uniform(jax.random.PRNGKey(1), (2, 4, 4, 3), dtype=jnp.float32),
-            "gt": jax.random.uniform(jax.random.PRNGKey(2), (2, 16, 16, 3), dtype=jnp.float32),
+            "lq": jax.random.uniform(jax.random.key(1), (2, 4, 4, 3), dtype=jnp.float32),
+            "gt": jax.random.uniform(jax.random.key(2), (2, 16, 16, 3), dtype=jnp.float32),
         }
-        key = jax.random.PRNGKey(3)
+        key = jax.random.key(3)
 
         hlo_net = (
             realesrnet_train_step.lower(
@@ -500,6 +644,57 @@ class TestCheckpointResume:
             with pytest.raises(FileNotFoundError):
                 ckpt.restore(RealESRNetState.create(_ESRNET, rngs=nnx.Rngs(0)))
 
+    def test_sync_checkpoint_grad_accum_and_xprof_trace(
+        self, image_dir: Path, tmp_path: Path
+    ) -> None:
+        cfg = dataclasses.replace(
+            _ESRNET,
+            optim_g=OptimizerConfig(
+                learning_rate=1e-3,
+                optimizer_type=OptimizerType.ADAMW,
+                weight_decay=1e-4,
+                grad_accum_steps=2,
+            ),
+        )
+        ref = train_realesrnet(cfg, _iterator(image_dir), rngs=nnx.Rngs(0), max_steps=4).state
+
+        ckpt_cfg = CheckpointConfig(
+            directory=tmp_path / "sync_ckpt", save_interval_steps=2, async_save=False
+        )
+        trace_dir = tmp_path / "xprof_trace"
+        with TrainingCheckpointer(ckpt_cfg) as ckpt:
+            res1 = train_realesrnet(
+                cfg,
+                _iterator(image_dir),
+                rngs=nnx.Rngs(0),
+                checkpointer=ckpt,
+                max_steps=2,
+                trace_dir=trace_dir,
+                trace_steps=(1, 2),
+            )
+            assert ckpt.latest_step() == 2
+        assert any(p.is_file() for p in trace_dir.rglob("*"))
+        assert res1.state.step == 2
+
+        with TrainingCheckpointer(ckpt_cfg) as ckpt:
+            fresh = RealESRNetState.create(cfg, rngs=nnx.Rngs(99))
+            res2 = train_realesrnet(
+                cfg, _iterator(image_dir), state=fresh, checkpointer=ckpt, max_steps=2
+            ).state
+        assert res2.step == ref.step == 4
+        _assert_trees_equal(nnx.state(res2.net_g), nnx.state(ref.net_g))
+        _assert_trees_equal(nnx.state(res2.opt_g), nnx.state(ref.opt_g))
+
+        with pytest.raises(ValueError, match="trace_steps"):
+            train_realesrnet(
+                cfg,
+                _iterator(image_dir),
+                rngs=nnx.Rngs(0),
+                max_steps=1,
+                trace_dir=tmp_path / "bad_trace",
+                trace_steps=(3, 1),
+            )
+
 
 class TestDataParallel:
     def test_mesh_shards_batches_and_trains_on_local_devices(self, image_dir: Path) -> None:
@@ -540,7 +735,7 @@ class TestDataParallel:
             rng = np.random.default_rng(0)
             batch = {"lq": rng.uniform(size=(4, 4, 4, 3)).astype(np.float32),
                      "gt": rng.uniform(size=(4, 16, 16, 3)).astype(np.float32)}
-            key = jax.random.PRNGKey(0)
+            key = jax.random.key(0)
 
             def run(mesh):
                 s = RealESRNetState.create(cfg, rngs=nnx.Rngs(0))
@@ -560,6 +755,137 @@ class TestDataParallel:
                 np.testing.assert_allclose(np.asarray(a), np.asarray(b), rtol=1e-4, atol=1e-6)
             leaf = jax.tree.leaves(params_dp)[0]
             assert len(leaf.sharding.device_set) == 2
+            print("OK")
+            """
+        )
+        env = {
+            **os.environ,
+            "JAX_PLATFORMS": "cpu",
+            "XLA_FLAGS": "--xla_force_host_platform_device_count=2",
+        }
+        proc = subprocess.run(
+            [sys.executable, "-c", script],
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=600,
+            check=False,
+        )
+        assert proc.returncode == 0, proc.stderr[-4000:]
+        assert proc.stdout.strip().endswith("OK")
+
+    def test_two_device_explicit_sharding_models_training_and_resume(
+        self, image_dir: Path, tmp_path: Path
+    ) -> None:
+        script = textwrap.dedent(
+            f"""
+            from pathlib import Path
+            import jax, jax.numpy as jnp, numpy as np
+            from flax import nnx
+            from jax.sharding import AxisType
+            from realesrgan_jax.data import DatasetConfig, build_realesrgan_dataset
+            from realesrgan_jax.degradation import DegradationConfig
+            from realesrgan_jax.models import (
+                RRDBNet, RRDBNetConfig, SRVGGConfig, SRVGGNetCompact, UNetDiscriminatorSNConfig
+            )
+            from realesrgan_jax.training import (
+                CheckpointConfig, EMAConfig, OptimizerConfig, PerceptualLossConfig,
+                RealESRGANTrainConfig, RealESRNetState, RealESRNetTrainConfig,
+                TrainingCheckpointer, create_data_parallel_sharding,
+                train_realesrgan, train_realesrnet,
+            )
+
+            assert jax.device_count() == 2
+            mesh = create_data_parallel_sharding()
+            assert mesh.axis_type == AxisType.Explicit
+
+            with jax.set_mesh(mesh.mesh):
+                x_in = mesh.shard_batch({{"x": np.ones((4, 8, 8, 3), np.float32)}})["x"]
+                for sc in (4, 2, 1):
+                    g_cfg = RRDBNetConfig(
+                        scale=sc, num_feat=8, num_block=2, num_grow_ch=4, scan_body=True
+                    )
+                    m = RRDBNet(g_cfg, rngs=nnx.Rngs(0))
+                    mesh.replicate_module(m)
+                    y = nnx.jit(lambda mod, a: mod(a))(m, x_in)
+                    assert y.sharding.is_equivalent_to(mesh.batch, 4)
+                for sc in (4, 2):
+                    srv_cfg = SRVGGConfig(upscale=sc, num_feat=8, num_conv=2)
+                    m = SRVGGNetCompact(srv_cfg, rngs=nnx.Rngs(0))
+                    mesh.replicate_module(m)
+                    y = nnx.jit(lambda mod, a: mod(a))(m, x_in)
+                    assert y.sharding.is_equivalent_to(mesh.batch, 4)
+
+            deg = DegradationConfig(
+                scale=4, gt_size=16, resize_scales=(0.5, 1.0), resize_scales2=(1.0,)
+            )
+            net_cfg = RealESRNetTrainConfig(
+                net_g=RRDBNetConfig(scale=4, num_feat=8, num_block=1, num_grow_ch=4),
+                degradation=deg,
+                optim_g=OptimizerConfig(learning_rate=1e-3),
+                ema=EMAConfig(decay=0.9),
+                high_order_degradation=True,
+                pool_size=4,
+                total_iter=10,
+                log_freq=1,
+            )
+
+            def make_it():
+                ds_cfg = DatasetConfig(
+                    gt_root={str(image_dir)!r}, crop_size=32, batch_size=2, seed=7
+                )
+                return iter(build_realesrgan_dataset(ds_cfg))
+
+            ref = train_realesrnet(
+                net_cfg, make_it(), rngs=nnx.Rngs(0), mesh=mesh, max_steps=4
+            ).state
+            ckpt_cfg = CheckpointConfig(
+                directory=Path({str(tmp_path)!r}) / "dp_ckpt", save_interval_steps=2
+            )
+            with TrainingCheckpointer(ckpt_cfg) as ckpt:
+                train_realesrnet(
+                    net_cfg,
+                    make_it(),
+                    rngs=nnx.Rngs(0),
+                    checkpointer=ckpt,
+                    mesh=mesh,
+                    max_steps=2,
+                )
+            with TrainingCheckpointer(ckpt_cfg) as ckpt:
+                fresh = RealESRNetState.create(net_cfg, rngs=nnx.Rngs(99))
+                resumed = train_realesrnet(
+                    net_cfg,
+                    make_it(),
+                    state=fresh,
+                    checkpointer=ckpt,
+                    mesh=mesh,
+                    max_steps=2,
+                ).state
+
+            assert resumed.step == ref.step == 4
+            for leaf in jax.tree.leaves(nnx.state(resumed.net_g, nnx.Param)):
+                assert len(leaf.sharding.device_set) == 2
+            ref_leaves = jax.tree.leaves(nnx.state(ref.net_g))
+            res_leaves = jax.tree.leaves(nnx.state(resumed.net_g))
+            for a, b in zip(res_leaves, ref_leaves, strict=True):
+                np.testing.assert_allclose(np.asarray(a), np.asarray(b), rtol=1e-4, atol=1e-5)
+
+            gan_cfg = RealESRGANTrainConfig(
+                net_g=RRDBNetConfig(scale=4, num_feat=8, num_block=1, num_grow_ch=4),
+                net_d=UNetDiscriminatorSNConfig(num_feat=8),
+                degradation=deg,
+                optim_g=OptimizerConfig(learning_rate=1e-3),
+                optim_d=OptimizerConfig(learning_rate=1e-3),
+                ema=EMAConfig(decay=0.9),
+                perceptual=PerceptualLossConfig(layer_weights=(("conv1_2", 0.1),)),
+                high_order_degradation=True,
+                pool_size=4,
+                total_iter=10,
+                log_freq=1,
+            )
+            gan_res = train_realesrgan(gan_cfg, make_it(), rngs=nnx.Rngs(0), mesh=mesh, max_steps=2)
+            assert all(np.isfinite(v) for v in gan_res.history[-1].values())
+            assert len(jax.tree.leaves(nnx.state(gan_res.state.net_d))[0].sharding.device_set) == 2
             print("OK")
             """
         )

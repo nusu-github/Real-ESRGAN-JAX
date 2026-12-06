@@ -46,8 +46,9 @@ def pixel_unshuffle(x: ImageNHWC, scale: int) -> ImageNHWC:
         raise ValueError(f"Spatial dimensions ({hh}, {hw}) must be divisible by scale={scale}")
     h = hh // scale
     w = hw // scale
-    # (B, H, s_h, W, s_w, C) -> (B, H, W, C, s_h, s_w) -> (B, H, W, C * s_h * s_w)
-    x_view = x.reshape(b, h, scale, w, scale, c)
+    # (B, H * s_h, W * s_w, C) -> (B, H, s_h, W, s_w, C) -> (B, H, W, C * s_h * s_w)
+    # Split one spatial axis per reshape so explicit SPMD shardings propagate cleanly.
+    x_view = x.reshape(b, h, scale, hw, c).reshape(b, h, scale, w, scale, c)
     return jnp.transpose(x_view, (0, 1, 3, 5, 2, 4)).reshape(b, h, w, c * scale * scale)
 
 
@@ -67,6 +68,10 @@ class RRDBNetConfig:
         remat: Rematerialize each :class:`RRDB` block during backpropagation
             (``nnx.remat``), trading recomputation for lower activation memory.
             Outputs, gradients, and parameter paths are identical either way.
+        scan_body: Execute the :class:`RRDB` trunk via ``nnx.scan`` over a
+            stacked ``RRDB`` parameter pytree (instead of unrolling a Python list),
+            sharply reducing XLA compile time and HLO size at the cost of stacking
+            trunk block weights along axis 0.
     """
 
     num_in_ch: int = 3
@@ -78,6 +83,7 @@ class RRDBNetConfig:
     dtype: Precision = Precision.FLOAT32
     param_dtype: Precision = Precision.FLOAT32
     remat: bool = False
+    scan_body: bool = False
 
     def __post_init__(self) -> None:
         if self.scale not in (1, 2, 4):
@@ -176,6 +182,37 @@ def _remat_block_call(block: RRDB, x: ImageNHWC) -> ImageNHWC:
     return block(x)
 
 
+def _create_scanned_rrdb_body(
+    num_block: int,
+    num_feat: int,
+    num_grow_ch: int,
+    *,
+    dtype: jnp.dtype,
+    param_dtype: jnp.dtype,
+    rngs: nnx.Rngs,
+) -> RRDB:
+    @nnx.vmap(in_axes=0, out_axes=0)
+    def _init_block(key: jax.Array) -> RRDB:
+        return RRDB(
+            num_feat,
+            num_grow_ch,
+            dtype=dtype,
+            param_dtype=param_dtype,
+            rngs=nnx.Rngs(params=key),
+        )
+
+    keys = jax.random.split(rngs.params(), num_block)
+    return _init_block(keys)
+
+
+def _scan_rrdb_body(feat: ImageNHWC, body: RRDB, *, remat: bool) -> ImageNHWC:
+    @nnx.scan(in_axes=(nnx.Carry, 0), out_axes=nnx.Carry)
+    def _step(x: ImageNHWC, block: RRDB) -> ImageNHWC:
+        return _remat_block_call(block, x) if remat else block(x)
+
+    return _step(feat, body)
+
+
 class RRDBNet(nnx.Module):
     """ESRGAN / Real-ESRGAN generator using Residual-in-Residual Dense Blocks.
 
@@ -207,18 +244,29 @@ class RRDBNet(nnx.Module):
             "rngs": rngs,
         }
         self.conv_first = nnx.Conv(in_ch, config.num_feat, **conv_kwargs)
-        self.body = nnx.List(
-            [
-                RRDB(
-                    config.num_feat,
-                    config.num_grow_ch,
-                    dtype=dtype,
-                    param_dtype=param_dtype,
-                    rngs=rngs,
-                )
-                for _ in range(config.num_block)
-            ]
-        )
+        self.body: nnx.List[RRDB] | RRDB
+        if config.scan_body:
+            self.body = _create_scanned_rrdb_body(
+                config.num_block,
+                config.num_feat,
+                config.num_grow_ch,
+                dtype=dtype,
+                param_dtype=param_dtype,
+                rngs=rngs,
+            )
+        else:
+            self.body = nnx.List(
+                [
+                    RRDB(
+                        config.num_feat,
+                        config.num_grow_ch,
+                        dtype=dtype,
+                        param_dtype=param_dtype,
+                        rngs=rngs,
+                    )
+                    for _ in range(config.num_block)
+                ]
+            )
         self.conv_body = nnx.Conv(config.num_feat, config.num_feat, **conv_kwargs)
         self.conv_up1 = nnx.Conv(config.num_feat, config.num_feat, **conv_kwargs)
         self.conv_up2 = nnx.Conv(config.num_feat, config.num_feat, **conv_kwargs)
@@ -244,9 +292,14 @@ class RRDBNet(nnx.Module):
             feat = pixel_unshuffle(feat, scale=4)
 
         feat = self.conv_first(feat)
-        body_out = feat
-        for block in self.body:
-            body_out = _remat_block_call(block, body_out) if self.config.remat else block(body_out)
+        if isinstance(self.body, RRDB):
+            body_out = _scan_rrdb_body(feat, self.body, remat=self.config.remat)
+        else:
+            body_out = feat
+            for block in self.body:
+                body_out = (
+                    _remat_block_call(block, body_out) if self.config.remat else block(body_out)
+                )
         body_feat = self.conv_body(body_out)
         feat = feat + body_feat
 

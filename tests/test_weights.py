@@ -393,7 +393,7 @@ class TestPyTorchIOAndSafetensors:
         save_nnx_safetensors(src, st_path)
         load_nnx_safetensors(dst, st_path, strict=True)
 
-        x = jax.random.uniform(jax.random.PRNGKey(3), (1, 16, 16, 3))
+        x = jax.random.uniform(jax.random.key(3), (1, 16, 16, 3))
         np.testing.assert_array_equal(
             src(x, update_stats=False),
             dst(x, update_stats=False),
@@ -451,6 +451,61 @@ class TestWeightConverters:
         del sd_missing["conv_last.bias"]
         with pytest.raises(ValueError, match="missing"):
             load_rrdbnet_weights(model, sd_missing)
+
+    def test_load_rrdbnet_weights_scanned_body(self) -> None:
+        rng = np.random.default_rng(17)
+        num_block = 2
+        sd: dict[str, np.ndarray] = {
+            "conv_first.weight": (rng.standard_normal((4, 3, 3, 3)) * 0.1).astype(np.float32),
+            "conv_first.bias": (rng.standard_normal((4,)) * 0.1).astype(np.float32),
+            "conv_body.weight": (rng.standard_normal((4, 4, 3, 3)) * 0.1).astype(np.float32),
+            "conv_body.bias": (rng.standard_normal((4,)) * 0.1).astype(np.float32),
+            "conv_up1.weight": (rng.standard_normal((4, 4, 3, 3)) * 0.1).astype(np.float32),
+            "conv_up1.bias": (rng.standard_normal((4,)) * 0.1).astype(np.float32),
+            "conv_up2.weight": (rng.standard_normal((4, 4, 3, 3)) * 0.1).astype(np.float32),
+            "conv_up2.bias": (rng.standard_normal((4,)) * 0.1).astype(np.float32),
+            "conv_hr.weight": (rng.standard_normal((4, 4, 3, 3)) * 0.1).astype(np.float32),
+            "conv_hr.bias": (rng.standard_normal((4,)) * 0.1).astype(np.float32),
+            "conv_last.weight": (rng.standard_normal((3, 4, 3, 3)) * 0.1).astype(np.float32),
+            "conv_last.bias": (rng.standard_normal((3,)) * 0.1).astype(np.float32),
+        }
+        in_ch_list = [4, 6, 8, 10, 12]
+        out_ch_list = [2, 2, 2, 2, 4]
+        for idx in range(num_block):
+            for rdb in ("rdb1", "rdb2", "rdb3"):
+                for c_idx, (ic, oc) in enumerate(
+                    zip(in_ch_list, out_ch_list, strict=True), start=1
+                ):
+                    sd[f"body.{idx}.{rdb}.conv{c_idx}.weight"] = (
+                        rng.standard_normal((oc, ic, 3, 3)) * 0.1
+                    ).astype(np.float32)
+                    sd[f"body.{idx}.{rdb}.conv{c_idx}.bias"] = (
+                        rng.standard_normal((oc,)) * 0.1
+                    ).astype(np.float32)
+
+        plain = RRDBNet(
+            RRDBNetConfig(scale=4, num_feat=4, num_block=num_block, num_grow_ch=2, scan_body=False),
+            rngs=nnx.Rngs(0),
+        )
+        scanned = RRDBNet(
+            RRDBNetConfig(scale=4, num_feat=4, num_block=num_block, num_grow_ch=2, scan_body=True),
+            rngs=nnx.Rngs(1),
+        )
+        load_rrdbnet_weights(plain, sd)
+        load_rrdbnet_weights(scanned, sd)
+
+        x = jax.random.uniform(jax.random.key(4), (1, 6, 6, 3))
+        np.testing.assert_allclose(
+            np.asarray(scanned(x)), np.asarray(plain(x)), rtol=1e-5, atol=1e-5
+        )
+
+        sd_missing = dict(sd)
+        del sd_missing["body.1.rdb2.conv3.bias"]
+        with pytest.raises(ValueError, match="missing"):
+            load_rrdbnet_weights(scanned, sd_missing)
+
+        with pytest.raises(ValueError, match="unexpected"):
+            load_rrdbnet_weights(scanned, {**sd, "body.0.extra": np.zeros((1,))})
 
     def test_load_srvgg_weights_prelu_and_conv_parity(self) -> None:
         cfg = SRVGGConfig(num_feat=4, num_conv=2, upscale=2, act_type=ActivationType.PRELU)

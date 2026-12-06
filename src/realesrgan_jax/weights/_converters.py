@@ -8,6 +8,7 @@ import jax.numpy as jnp
 import numpy as np
 
 from realesrgan_jax.models import (
+    RRDB,
     VGG19_LAYER_NAMES,
     RRDBNet,
     SpectralNormConv,
@@ -123,7 +124,8 @@ def load_rrdbnet_weights(
     """Load BasicSR / Real-ESRGAN PyTorch weights into an :class:`RRDBNet` in place.
 
     Transposes all Conv2d kernels from ``(O, I, H, W)`` to ``(H, W, I, O)`` and
-    verifies an exact 1-to-1 key match.
+    verifies an exact 1-to-1 key match. Supports both standard list trunks
+    (``scan_body=False``) and stacked scanned trunks (``scan_body=True``).
 
     Args:
         model: Target :class:`RRDBNet` instance.
@@ -138,11 +140,12 @@ def load_rrdbnet_weights(
 
     _load_conv2d(model.conv_first, state_dict, "conv_first", used_keys, missing_keys)
 
-    for block_idx, block in enumerate(model.body):
+    if isinstance(model.body, RRDB):
+        num_block = model.config.num_block
         for rdb_name, rdb in (
-            ("rdb1", block.rdb1),
-            ("rdb2", block.rdb2),
-            ("rdb3", block.rdb3),
+            ("rdb1", model.body.rdb1),
+            ("rdb2", model.body.rdb2),
+            ("rdb3", model.body.rdb3),
         ):
             for conv_name, conv in (
                 ("conv1", rdb.conv1),
@@ -151,8 +154,52 @@ def load_rrdbnet_weights(
                 ("conv4", rdb.conv4),
                 ("conv5", rdb.conv5),
             ):
-                prefix = f"body.{block_idx}.{rdb_name}.{conv_name}"
-                _load_conv2d(conv, state_dict, prefix, used_keys, missing_keys)
+                kernel_slices: list[np.ndarray] = []
+                for block_idx in range(num_block):
+                    w_key = f"body.{block_idx}.{rdb_name}.{conv_name}.weight"
+                    if w_key in state_dict:
+                        used_keys.add(w_key)
+                        kernel_slices.append(_transpose_conv2d(state_dict[w_key], w_key))
+                    else:
+                        missing_keys.append(w_key)
+                if len(kernel_slices) == num_block:
+                    _assign_array(
+                        conv.kernel,
+                        np.stack(kernel_slices, axis=0),
+                        f"body.*.{rdb_name}.{conv_name}.weight",
+                    )
+
+                if conv.bias is not None:
+                    bias_slices: list[np.ndarray] = []
+                    for block_idx in range(num_block):
+                        b_key = f"body.{block_idx}.{rdb_name}.{conv_name}.bias"
+                        if b_key in state_dict:
+                            used_keys.add(b_key)
+                            bias_slices.append(state_dict[b_key])
+                        else:
+                            missing_keys.append(b_key)
+                    if len(bias_slices) == num_block:
+                        _assign_array(
+                            conv.bias,
+                            np.stack(bias_slices, axis=0),
+                            f"body.*.{rdb_name}.{conv_name}.bias",
+                        )
+    else:
+        for block_idx, block in enumerate(model.body):
+            for rdb_name, rdb in (
+                ("rdb1", block.rdb1),
+                ("rdb2", block.rdb2),
+                ("rdb3", block.rdb3),
+            ):
+                for conv_name, conv in (
+                    ("conv1", rdb.conv1),
+                    ("conv2", rdb.conv2),
+                    ("conv3", rdb.conv3),
+                    ("conv4", rdb.conv4),
+                    ("conv5", rdb.conv5),
+                ):
+                    prefix = f"body.{block_idx}.{rdb_name}.{conv_name}"
+                    _load_conv2d(conv, state_dict, prefix, used_keys, missing_keys)
 
     _load_conv2d(model.conv_body, state_dict, "conv_body", used_keys, missing_keys)
     _load_conv2d(model.conv_up1, state_dict, "conv_up1", used_keys, missing_keys)

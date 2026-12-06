@@ -10,7 +10,7 @@ readme = "README.md"
 license = "BSD-3-Clause"
 requires-python = ">=3.12"
 dependencies = [
-    "jax[cuda13]>=0.12.0",
+    "jax>=0.12.0",
     "flax>=0.12.0",
     "optax>=0.2.8",
     "orbax-checkpoint>=0.12.0",
@@ -27,6 +27,12 @@ dependencies = [
     "pyyaml>=6.0.0",
     "flatbuffers>=24.3.25",
 ]
+
+[project.optional-dependencies]
+cpu = []
+cuda12 = ["jax[cuda12]>=0.12.0"]
+cuda13 = ["jax[cuda13]>=0.12.0"]
+tpu = ["jax[tpu]>=0.12.0"]
 
 [project.scripts]
 realesrgan-jax = "realesrgan_jax.cli:main"
@@ -51,6 +57,15 @@ explicit = true
 [tool.uv.sources]
 torch = { index = "pytorch-cpu" }
 torchvision = { index = "pytorch-cpu" }
+
+[tool.uv]
+conflicts = [
+    [
+        { extra = "cuda12" },
+        { extra = "cuda13" },
+        { extra = "tpu" },
+    ],
+]
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/realesrgan_jax"]
@@ -93,6 +108,7 @@ docstring-code-format = true
 testpaths = ["tests"]
 markers = [
     "parity: numerical parity checks against upstream PyTorch (requires the 'reference' group)",
+    "gpu: tests that require an NVIDIA/AMD GPU backend",
 ]
 
 [tool.pyright]

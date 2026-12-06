@@ -129,7 +129,8 @@ def test_ptq_preserves_shape_dtype_and_fidelity(
     np.testing.assert_array_equal(np.asarray(out_again), np.asarray(out))
 
     if recipe.resolve_execution("gpu" if _HAS_GPU else "cpu") == QuantExecution.INTEGER:
-        assert "float8_e4m3fn" in quantized_param_dtypes(qmodel)
+        expected_dtype = "float8_e4m3fn" if recipe.scheme == QuantScheme.W8A8_FP8 else "int8"
+        assert expected_dtype in quantized_param_dtypes(qmodel)
 
 
 def test_integer_int8_ptq_runs_with_int8_weights_on_cpu() -> None:
@@ -148,6 +149,7 @@ def test_integer_int8_ptq_runs_with_int8_weights_on_cpu() -> None:
     assert _psnr(out, ref) >= 35.0
 
 
+@pytest.mark.gpu
 @pytest.mark.skipif(not _HAS_GPU, reason="requires a GPU backend")
 def test_integer_int8_ptq_is_rejected_on_gpu() -> None:
     gpu_input = jax.device_put(_images(1), jax.devices("gpu")[0])

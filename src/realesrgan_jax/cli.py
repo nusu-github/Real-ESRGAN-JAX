@@ -6,6 +6,8 @@ Canonical import path: ``realesrgan_jax.cli``.
 from __future__ import annotations
 
 import argparse
+import contextlib
+import logging
 import os
 from dataclasses import replace
 from pathlib import Path
@@ -27,6 +29,7 @@ from realesrgan_jax.models import (
     RRDBNetConfig,
     SRVGGConfig,
     SRVGGNetCompact,
+    VGG19FeatureExtractor,
 )
 from realesrgan_jax.quantize import (
     W8_INT8,
@@ -50,6 +53,7 @@ from realesrgan_jax.weights import (
     load_pytorch_state_dict,
     load_rrdbnet_weights,
     load_srvgg_weights,
+    load_vgg19_weights,
 )
 
 if TYPE_CHECKING:
@@ -312,9 +316,13 @@ def _cmd_train(args: argparse.Namespace) -> int:
     from realesrgan_jax.data import DatasetConfig, build_realesrgan_dataset
     from realesrgan_jax.training import (
         CheckpointConfig,
+        RealESRGANState,
         RealESRGANTrainConfig,
+        RealESRNetState,
         RealESRNetTrainConfig,
         TrainingCheckpointer,
+        build_generator,
+        create_data_parallel_sharding,
         load_train_config,
         train_realesrgan,
         train_realesrnet,
@@ -339,47 +347,75 @@ def _cmd_train(args: argparse.Namespace) -> int:
         crop_size=args.crop_size,
         batch_size=args.batch_size,
         seed=config.seed,
+        worker_count=args.num_workers,
     )
     data_iter = iter(build_realesrgan_dataset(ds_cfg))
 
+    use_dp = jax.device_count() > 1 if args.data_parallel is None else args.data_parallel
+    mesh = create_data_parallel_sharding() if use_dp else None
+
+    rngs = nnx.Rngs(config.seed)
+    net_g: RRDBNet | SRVGGNetCompact | None = None
+    if args.pretrained_g is not None:
+        net_g = build_generator(config.net_g, rngs=rngs)
+        _load_weights_into_model(net_g, args.pretrained_g)
+
     ckpt_dir = args.checkpoint_dir
-    if ckpt_dir is not None:
-        default_interval = (
-            config.checkpoint.save_interval_steps if config.checkpoint is not None else 100
-        )
-        save_every = max(1, min(default_interval, args.steps or 100))
-        ckpt_cfg = CheckpointConfig(directory=ckpt_dir, save_interval_steps=save_every)
-        with TrainingCheckpointer(ckpt_cfg) as checkpointer:
-            if isinstance(config, RealESRNetTrainConfig):
-                result = train_realesrnet(
-                    config,
-                    data_iter,
-                    checkpointer=checkpointer,
-                    max_steps=args.steps,
-                    resume=args.resume,
-                )
-            else:
-                result = train_realesrgan(
-                    config,
-                    data_iter,
-                    checkpointer=checkpointer,
-                    max_steps=args.steps,
-                    resume=args.resume,
-                )
-    else:
+    with contextlib.ExitStack() as stack:
+        checkpointer: TrainingCheckpointer | None = None
+        resume = False
+        if ckpt_dir is not None:
+            default_interval = (
+                config.checkpoint.save_interval_steps if config.checkpoint is not None else 100
+            )
+            save_every = max(1, min(default_interval, args.steps or 100))
+            ckpt_cfg = CheckpointConfig(directory=ckpt_dir, save_interval_steps=save_every)
+            checkpointer = stack.enter_context(TrainingCheckpointer(ckpt_cfg))
+            resume = args.resume
+
         if isinstance(config, RealESRNetTrainConfig):
+            net_state = (
+                RealESRNetState.create(config, rngs=rngs, net_g=net_g)
+                if net_g is not None
+                else None
+            )
             result = train_realesrnet(
                 config,
                 data_iter,
+                state=net_state,
+                checkpointer=checkpointer,
+                mesh=mesh,
                 max_steps=args.steps,
-                resume=False,
+                resume=resume,
+                trace_dir=args.trace_dir,
             )
         else:
+            vgg: VGG19FeatureExtractor | None = None
+            if args.vgg_weights is not None:
+                vgg = VGG19FeatureExtractor(config.perceptual.vgg_config(), rngs=rngs)
+                if args.vgg_weights.suffix == ".safetensors":
+                    load_nnx_safetensors(vgg, args.vgg_weights, strict=True)
+                else:
+                    load_vgg19_weights(vgg, load_pytorch_state_dict(args.vgg_weights))
+            else:
+                logging.getLogger("realesrgan_jax.cli").warning(
+                    "Stage 2 training started without --vgg-weights; "
+                    "VGG19 perceptual extractor is randomly initialized."
+                )
+            gan_state = (
+                RealESRGANState.create(config, rngs=rngs, net_g=net_g, vgg=vgg)
+                if (net_g is not None or vgg is not None)
+                else None
+            )
             result = train_realesrgan(
                 config,
                 data_iter,
+                state=gan_state,
+                checkpointer=checkpointer,
+                mesh=mesh,
                 max_steps=args.steps,
-                resume=False,
+                resume=resume,
+                trace_dir=args.trace_dir,
             )
 
     print(f"Training completed at step {result.state.step} ({len(result.history)} logged steps).")
@@ -571,6 +607,39 @@ def build_parser() -> argparse.ArgumentParser:
         action=argparse.BooleanOptionalAction,
         default=True,
         help="Resume from latest checkpoint in --checkpoint-dir if present (default: True).",
+    )
+    p_tr.add_argument(
+        "--pretrained-g",
+        type=Path,
+        default=None,
+        help="Optional .pth or .safetensors checkpoint to initialize the generator.",
+    )
+    p_tr.add_argument(
+        "--vgg-weights",
+        type=Path,
+        default=None,
+        help="Optional VGG19 .pth or .safetensors checkpoint for Stage 2 perceptual loss.",
+    )
+    p_tr.add_argument(
+        "--data-parallel",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help=(
+            "Replicate model state and shard batches across all devices "
+            "(default: auto when >1 device)."
+        ),
+    )
+    p_tr.add_argument(
+        "--trace-dir",
+        type=Path,
+        default=None,
+        help="Optional XProf trace output directory during training.",
+    )
+    p_tr.add_argument(
+        "--num-workers",
+        type=int,
+        default=0,
+        help="Number of Grain multiprocessing data-loading workers (default: 0).",
     )
     p_tr.set_defaults(handler=_cmd_train)
 

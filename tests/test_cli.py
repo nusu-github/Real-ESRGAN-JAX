@@ -78,12 +78,26 @@ def test_cli_parser_covers_all_subcommands_and_flags() -> None:
             "--steps",
             "20",
             "--no-resume",
+            "--pretrained-g",
+            "g.safetensors",
+            "--vgg-weights",
+            "vgg.pth",
+            "--no-data-parallel",
+            "--trace-dir",
+            "traces",
+            "--num-workers",
+            "2",
         ]
     )
     assert tr.command == "train"
     assert tr.stage == "realesrgan"
     assert tr.steps == 20
     assert tr.resume is False
+    assert tr.pretrained_g == Path("g.safetensors")
+    assert tr.vgg_weights == Path("vgg.pth")
+    assert tr.data_parallel is False
+    assert tr.trace_dir == Path("traces")
+    assert tr.num_workers == 2
 
     q = parser.parse_args(
         [
@@ -401,3 +415,86 @@ def test_cli_upscale_tile_batch_size_and_cache_controls(
     monkeypatch.delenv("REALESRGAN_JAX_DISABLE_CACHE", raising=False)
     assert main([*base_args, "--output", str(out_b4), "--tile-batch-size", "4"]) == 0
     assert len(cache_calls) == 1
+
+
+def test_cli_train_smoke_with_pretrained_checkpoint_and_trace(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    import yaml
+
+    from realesrgan_jax.models import RRDBNet, RRDBNetConfig
+    from realesrgan_jax.training import CheckpointConfig, TrainingCheckpointer
+
+    data_dir = tmp_path / "gt"
+    data_dir.mkdir()
+    img = np.random.default_rng(3).integers(0, 256, size=(24, 24, 3), dtype=np.uint8)
+    for i in range(4):
+        save_image(img, data_dir / f"gt_{i}.png")
+
+    net_g = RRDBNet(
+        RRDBNetConfig(scale=4, num_feat=8, num_block=1, num_grow_ch=4),
+        rngs=nnx.Rngs(0),
+    )
+    pretrained_g = tmp_path / "init_g.safetensors"
+    save_nnx_safetensors(net_g, pretrained_g)
+
+    cfg_path = tmp_path / "train.yml"
+    cfg_path.write_text(
+        yaml.safe_dump(
+            {
+                "model_type": "RealESRNetModel",
+                "scale": 4,
+                "manual_seed": 0,
+                "gt_size": 16,
+                "queue_size": 4,
+                "resize_scales": [1.0],
+                "resize_scales2": [1.0],
+                "network_g": {
+                    "type": "RRDBNet",
+                    "num_in_ch": 3,
+                    "num_out_ch": 3,
+                    "num_feat": 8,
+                    "num_block": 1,
+                    "num_grow_ch": 4,
+                },
+                "train": {
+                    "optim_g": {"type": "Adam", "lr": 1e-3},
+                    "scheduler": {"type": "MultiStepLR", "milestones": [10], "gamma": 0.5},
+                    "total_iter": 2,
+                },
+                "logger": {"print_freq": 1, "save_checkpoint_freq": 2},
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    ckpt_dir = tmp_path / "ckpt"
+    trace_dir = tmp_path / "trace"
+    rc = main(
+        [
+            "train",
+            "--config",
+            str(cfg_path),
+            "--data-dir",
+            str(data_dir),
+            "--pretrained-g",
+            str(pretrained_g),
+            "--checkpoint-dir",
+            str(ckpt_dir),
+            "--trace-dir",
+            str(trace_dir),
+            "--no-data-parallel",
+            "--steps",
+            "2",
+            "--batch-size",
+            "2",
+            "--crop-size",
+            "16",
+            "--no-cache",
+        ]
+    )
+    assert rc == 0
+    assert "Training completed at step 2" in capsys.readouterr().out
+    with TrainingCheckpointer(CheckpointConfig(directory=ckpt_dir)) as ckpt:
+        assert ckpt.latest_step() == 2
+    assert any(p.is_file() for p in trace_dir.rglob("*"))

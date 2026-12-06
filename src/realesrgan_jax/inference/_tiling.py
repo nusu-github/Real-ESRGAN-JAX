@@ -128,6 +128,55 @@ class _TileRegion:
     crop_x1: int
 
 
+def _build_tile_batch(
+    img: ImageNHWC,
+    chunk: list[_TileRegion],
+    *,
+    static_h: int,
+    static_w: int,
+    tile_batch_size: int,
+) -> ImageNHWC:
+    tiles: list[ImageNHWC] = []
+    for region in chunk:
+        tile = img[
+            :,
+            region.in_y0_pad : region.in_y1_pad,
+            region.in_x0_pad : region.in_x1_pad,
+            :,
+        ]
+        pad_b = static_h - tile.shape[1]
+        pad_r = static_w - tile.shape[2]
+        if pad_b > 0 or pad_r > 0:
+            tile = jnp.pad(
+                tile,
+                ((0, 0), (0, pad_b), (0, pad_r), (0, 0)),
+                mode="edge",
+            )
+        tiles.append(tile)
+
+    if tile_batch_size == 1:
+        return tiles[0]
+    if len(tiles) < tile_batch_size:
+        tiles.extend([tiles[-1]] * (tile_batch_size - len(tiles)))
+    return jnp.concatenate(tiles, axis=0)
+
+
+def _stitch_tile_batch(
+    output_np: np.ndarray,
+    out_batch: np.ndarray,
+    chunk: list[_TileRegion],
+    batch: int,
+) -> None:
+    for idx, region in enumerate(chunk):
+        out_tile = out_batch[idx * batch : (idx + 1) * batch]
+        output_np[:, region.out_y0 : region.out_y1, region.out_x0 : region.out_x1, :] = out_tile[
+            :,
+            region.crop_y0 : region.crop_y1,
+            region.crop_x0 : region.crop_x1,
+            :,
+        ]
+
+
 def _run_tiled_numpy(
     forward_fn: Callable[[ImageNHWC], ImageNHWC],
     img: ImageNHWC,
@@ -192,52 +241,40 @@ def _run_tiled_numpy(
             )
 
     output_np: np.ndarray | None = None
+    pending: tuple[list[_TileRegion], ImageNHWC] | None = None
 
-    for start in range(0, len(regions), tile_batch_size):
-        chunk = regions[start : start + tile_batch_size]
-        tiles: list[ImageNHWC] = []
-        for region in chunk:
-            tile = img[
-                :,
-                region.in_y0_pad : region.in_y1_pad,
-                region.in_x0_pad : region.in_x1_pad,
-                :,
-            ]
-            pad_b = static_h - tile.shape[1]
-            pad_r = static_w - tile.shape[2]
-            if pad_b > 0 or pad_r > 0:
-                tile = jnp.pad(
-                    tile,
-                    ((0, 0), (0, pad_b), (0, pad_r), (0, 0)),
-                    mode="edge",
-                )
-            tiles.append(tile)
-
-        if tile_batch_size == 1:
-            batch_in = tiles[0]
-        else:
-            if len(tiles) < tile_batch_size:
-                tiles.extend([tiles[-1]] * (tile_batch_size - len(tiles)))
-            batch_in = jnp.concatenate(tiles, axis=0)
-
-        out_batch = np.asarray(forward_fn(batch_in))
-        if output_np is None:
+    def _flush_pending(
+        item: tuple[list[_TileRegion], ImageNHWC],
+        buf: np.ndarray | None,
+    ) -> np.ndarray:
+        prev_chunk, prev_dev_out = item
+        out_batch = np.asarray(prev_dev_out)
+        if buf is None:
             out_c = out_batch.shape[-1]
-            output_np = np.empty(
+            buf = np.empty(
                 (batch, height * scale, width * scale, out_c),
                 dtype=out_batch.dtype,
             )
+        _stitch_tile_batch(buf, out_batch, prev_chunk, batch)
+        return buf
 
-        for idx, region in enumerate(chunk):
-            out_tile = out_batch[idx * batch : (idx + 1) * batch]
-            output_np[:, region.out_y0 : region.out_y1, region.out_x0 : region.out_x1, :] = (
-                out_tile[
-                    :,
-                    region.crop_y0 : region.crop_y1,
-                    region.crop_x0 : region.crop_x1,
-                    :,
-                ]
-            )
+    # Overlap device execution for chunk i with host copy/stitching for chunk i - 1.
+    for start in range(0, len(regions), tile_batch_size):
+        chunk = regions[start : start + tile_batch_size]
+        batch_in = _build_tile_batch(
+            img,
+            chunk,
+            static_h=static_h,
+            static_w=static_w,
+            tile_batch_size=tile_batch_size,
+        )
+        next_dev_out = forward_fn(batch_in)
+        if pending is not None:
+            output_np = _flush_pending(pending, output_np)
+        pending = (chunk, next_dev_out)
+
+    if pending is not None:
+        output_np = _flush_pending(pending, output_np)
 
     assert output_np is not None
     return output_np

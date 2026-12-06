@@ -1,0 +1,60 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  python:
+    name: Python Checks & CPU Tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+
+      - name: Install Python and dependencies
+        run: |
+          uv python install 3.13
+          uv sync --group dev
+
+      - name: Ruff format check
+        run: uv run ruff format --check src tests examples
+
+      - name: Ruff lint
+        run: uv run ruff check src tests examples
+
+      - name: Pyrefly type check
+        run: uv run pyrefly check
+
+      - name: Pyright type check
+        run: uv run pyright src examples
+
+      - name: Pytest (CPU)
+        run: uv run pytest -m "not parity and not gpu"
+
+  rust:
+    name: Rust PJRT Runtime Checks & Tests
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: native/realesrgan-pjrt-rs
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Cargo fmt check
+        run: cargo fmt --check
+
+      - name: Cargo clippy
+        run: cargo clippy --all-targets -- -D warnings
+
+      - name: Cargo test
+        run: cargo test

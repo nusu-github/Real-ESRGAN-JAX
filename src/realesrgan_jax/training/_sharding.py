@@ -8,7 +8,7 @@ from typing import TYPE_CHECKING, Any
 import jax
 import numpy as np
 from flax import nnx
-from jax.sharding import Mesh, NamedSharding, PartitionSpec
+from jax.sharding import AxisType, Mesh, NamedSharding, PartitionSpec
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -32,8 +32,18 @@ class DataParallelMesh:
 
     @property
     def num_devices(self) -> int:
-        """Number of devices participating in data parallelism."""
+        """Total number of devices participating in data parallelism."""
         return int(self.mesh.devices.size)
+
+    @property
+    def local_num_devices(self) -> int:
+        """Number of local addressable devices on the current process."""
+        return len(self.mesh.local_devices)
+
+    @property
+    def axis_type(self) -> AxisType:
+        """Sharding axis mode configured for ``axis_name``."""
+        return self.mesh.axis_types[0]
 
     @property
     def replicated(self) -> NamedSharding:
@@ -48,6 +58,10 @@ class DataParallelMesh:
     def shard_batch(self, batch: Any) -> Any:
         """Place every array leaf of ``batch`` with its leading axis split across devices.
 
+        On multi-process topologies (``jax.process_count() > 1``), leaves are
+        interpreted as process-local batches and assembled via
+        ``jax.make_array_from_process_local_data``.
+
         Args:
             batch: PyTree of arrays whose leading dimension is the batch size.
 
@@ -57,14 +71,17 @@ class DataParallelMesh:
         Raises:
             ValueError: If a leaf's batch size is not divisible by the device count.
         """
+        multi_host = jax.process_count() > 1
+        divisor = self.local_num_devices if multi_host else self.num_devices
 
         def _put(x: Any) -> jax.Array:
             arr = x if isinstance(x, jax.Array) else np.asarray(x)
-            if arr.ndim == 0 or arr.shape[0] % self.num_devices != 0:
+            if arr.ndim == 0 or arr.shape[0] % divisor != 0:
                 raise ValueError(
-                    f"Leading dimension of shape {arr.shape} must be divisible by "
-                    f"{self.num_devices} devices"
+                    f"Leading dimension of shape {arr.shape} must be divisible by {divisor} devices"
                 )
+            if multi_host:
+                return jax.make_array_from_process_local_data(self.batch, arr)
             return jax.device_put(arr, self.batch)
 
         return jax.tree.map(_put, batch)
@@ -82,12 +99,14 @@ def create_data_parallel_sharding(
     devices: Sequence[Any] | None = None,
     *,
     axis_name: str = "data",
+    axis_type: AxisType = AxisType.Explicit,
 ) -> DataParallelMesh:
     """Create a :class:`DataParallelMesh` over ``devices``.
 
     Args:
         devices: Devices to use; defaults to all devices of the default backend.
         axis_name: Name of the data-parallel mesh axis.
+        axis_type: JAX sharding axis mode (defaults to ``AxisType.Explicit``).
 
     Returns:
         The data-parallel mesh wrapper.
@@ -98,4 +117,10 @@ def create_data_parallel_sharding(
     devs = list(jax.devices() if devices is None else devices)
     if not devs:
         raise ValueError("At least one device is required")
-    return DataParallelMesh(mesh=Mesh(np.asarray(devs), (axis_name,)), axis_name=axis_name)
+    mesh = jax.make_mesh(
+        (len(devs),),
+        (axis_name,),
+        axis_types=(axis_type,),
+        devices=devs,
+    )
+    return DataParallelMesh(mesh=mesh, axis_name=axis_name)

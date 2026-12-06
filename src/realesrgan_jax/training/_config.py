@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import functools
 from collections.abc import Mapping
 from dataclasses import dataclass, field, fields
+from enum import StrEnum
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -28,22 +30,42 @@ type GeneratorConfig = RRDBNetConfig | SRVGGConfig
 type TrainConfig = RealESRNetTrainConfig | RealESRGANTrainConfig
 
 
+class OptimizerType(StrEnum):
+    """Supported gradient optimization algorithms."""
+
+    ADAM = "adam"
+    ADAMW = "adamw"
+
+
+class ScheduleType(StrEnum):
+    """Supported learning-rate schedules."""
+
+    MULTISTEP = "multistep"
+    COSINE = "cosine"
+
+
 @dataclass(frozen=True, kw_only=True)
 class OptimizerConfig:
-    """Adam optimizer with a multi-step learning-rate schedule.
+    """Adam / AdamW optimizer with configurable schedule, warmup, and grad accumulation.
 
-    Matches PyTorch ``Adam`` (L2 ``weight_decay`` added to the gradient) combined
-    with ``MultiStepLR``: the learning rate is multiplied by ``gamma`` once the
-    update count reaches each milestone.
+    By default, matches PyTorch ``Adam`` (L2 ``weight_decay`` added to the gradient)
+    combined with ``MultiStepLR``: the learning rate is multiplied by ``gamma`` once
+    the update count reaches each milestone.
 
     Attributes:
-        learning_rate: Initial learning rate.
+        learning_rate: Initial (or peak after warmup) learning rate.
         betas: Adam ``(beta1, beta2)`` coefficients.
         eps: Adam numerical-stability epsilon.
-        weight_decay: L2 penalty coefficient added to gradients before Adam.
-        milestones: Update counts at which the learning rate decays by ``gamma``.
+        weight_decay: Weight decay coefficient (L2 for Adam, decoupled for AdamW).
+        milestones: Update counts at which ``multistep`` decays by ``gamma``.
         gamma: Multiplicative learning-rate decay factor at each milestone.
         grad_clip_norm: Optional global gradient-norm clipping threshold.
+        optimizer_type: Optimizer variant (``OptimizerType.ADAM`` or ``ADAMW``).
+        schedule_type: Learning-rate schedule (``ScheduleType.MULTISTEP`` or ``COSINE``).
+        warmup_steps: Number of linear warmup updates from ``0`` to ``learning_rate``.
+        decay_steps: Total schedule length (including warmup) for ``COSINE``.
+        min_lr_ratio: Minimum learning-rate ratio at the end of cosine decay.
+        grad_accum_steps: Micro-batch gradient accumulation steps via ``optax.MultiSteps``.
     """
 
     learning_rate: float = 2e-4
@@ -53,6 +75,12 @@ class OptimizerConfig:
     milestones: tuple[int, ...] = ()
     gamma: float = 0.5
     grad_clip_norm: float | None = None
+    optimizer_type: OptimizerType = OptimizerType.ADAM
+    schedule_type: ScheduleType = ScheduleType.MULTISTEP
+    warmup_steps: int = 0
+    decay_steps: int | None = None
+    min_lr_ratio: float = 0.0
+    grad_accum_steps: int = 1
 
     def __post_init__(self) -> None:
         if self.learning_rate <= 0:
@@ -63,9 +91,55 @@ class OptimizerConfig:
             raise ValueError(f"milestones must be positive and sorted, got {self.milestones}")
         if self.grad_clip_norm is not None and self.grad_clip_norm <= 0:
             raise ValueError(f"grad_clip_norm must be > 0, got {self.grad_clip_norm}")
+        if self.warmup_steps < 0:
+            raise ValueError(f"warmup_steps must be >= 0, got {self.warmup_steps}")
+        if not 0.0 <= self.min_lr_ratio <= 1.0:
+            raise ValueError(f"min_lr_ratio must be in [0, 1], got {self.min_lr_ratio}")
+        if self.grad_accum_steps < 1:
+            raise ValueError(f"grad_accum_steps must be >= 1, got {self.grad_accum_steps}")
+        if self.decay_steps is not None and self.decay_steps <= 0:
+            raise ValueError(f"decay_steps must be > 0, got {self.decay_steps}")
+        if self.schedule_type == ScheduleType.COSINE:
+            if self.decay_steps is None or self.decay_steps <= self.warmup_steps:
+                raise ValueError(
+                    "decay_steps must be set and > warmup_steps when schedule_type='cosine', "
+                    f"got decay_steps={self.decay_steps}, warmup_steps={self.warmup_steps}"
+                )
+        elif self.warmup_steps > 0 and any(m <= self.warmup_steps for m in self.milestones):
+            raise ValueError(
+                f"milestones {self.milestones} must be > warmup_steps ({self.warmup_steps})"
+            )
 
     def schedule(self) -> optax.Schedule:
-        """Return the multi-step learning-rate schedule as an ``optax.Schedule``."""
+        """Return the configured learning-rate schedule as an ``optax.Schedule``."""
+        if self.schedule_type == ScheduleType.COSINE:
+            assert self.decay_steps is not None
+            if self.warmup_steps > 0:
+                return optax.warmup_cosine_decay_schedule(
+                    init_value=0.0,
+                    peak_value=self.learning_rate,
+                    warmup_steps=self.warmup_steps,
+                    decay_steps=self.decay_steps,
+                    end_value=self.learning_rate * self.min_lr_ratio,
+                )
+            return optax.cosine_decay_schedule(
+                init_value=self.learning_rate,
+                decay_steps=self.decay_steps,
+                alpha=self.min_lr_ratio,
+            )
+
+        if self.warmup_steps > 0:
+            warmup = optax.linear_schedule(0.0, self.learning_rate, self.warmup_steps)
+            after_warmup = (
+                optax.constant_schedule(self.learning_rate)
+                if not self.milestones
+                else optax.piecewise_constant_schedule(
+                    self.learning_rate,
+                    {int(m - self.warmup_steps): self.gamma for m in self.milestones},
+                )
+            )
+            return optax.join_schedules([warmup, after_warmup], boundaries=[self.warmup_steps])
+
         if not self.milestones:
             return optax.constant_schedule(self.learning_rate)
         return optax.piecewise_constant_schedule(
@@ -74,14 +148,29 @@ class OptimizerConfig:
 
     def build(self) -> optax.GradientTransformation:
         """Build the ``optax`` gradient transformation for this configuration."""
-        chain: list[optax.GradientTransformation] = []
-        if self.grad_clip_norm is not None:
-            chain.append(optax.clip_by_global_norm(self.grad_clip_norm))
-        if self.weight_decay > 0:
-            chain.append(optax.add_decayed_weights(self.weight_decay))
-        chain.append(optax.scale_by_adam(b1=self.betas[0], b2=self.betas[1], eps=self.eps))
-        chain.append(optax.scale_by_learning_rate(self.schedule()))
-        return optax.chain(*chain)
+        return _build_optimizer(self)
+
+
+@functools.lru_cache(maxsize=64)
+def _build_optimizer(config: OptimizerConfig) -> optax.GradientTransformation:
+    chain: list[optax.GradientTransformation] = []
+    if config.grad_clip_norm is not None:
+        chain.append(optax.clip_by_global_norm(config.grad_clip_norm))
+    if config.optimizer_type == OptimizerType.ADAM:
+        if config.weight_decay > 0:
+            chain.append(optax.add_decayed_weights(config.weight_decay))
+        chain.append(optax.scale_by_adam(b1=config.betas[0], b2=config.betas[1], eps=config.eps))
+    else:
+        chain.append(optax.scale_by_adam(b1=config.betas[0], b2=config.betas[1], eps=config.eps))
+        if config.weight_decay > 0:
+            chain.append(optax.add_decayed_weights(config.weight_decay))
+    chain.append(optax.scale_by_learning_rate(config.schedule()))
+    tx = optax.chain(*chain)
+    if config.grad_accum_steps > 1:
+        return optax.MultiSteps(
+            tx, every_k_schedule=config.grad_accum_steps
+        ).gradient_transformation()
+    return tx
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -113,12 +202,16 @@ class CheckpointConfig:
         save_interval_steps: Save every this many training iterations.
         max_to_keep: Number of most recent checkpoints to retain (``None`` keeps all).
         async_save: Write array data in a background thread.
+        use_ocdbt: Store arrays in Orbax's OCDBT merged B-tree format.
+        use_zarr3: Store array chunks in Zarr v3 format.
     """
 
     directory: str | Path
     save_interval_steps: int = 5000
     max_to_keep: int | None = 3
     async_save: bool = True
+    use_ocdbt: bool = True
+    use_zarr3: bool = True
 
     def __post_init__(self) -> None:
         if self.save_interval_steps < 1:
@@ -415,6 +508,8 @@ def _parse_generator(opt: Mapping[str, Any], scale: ScaleFactor) -> GeneratorCon
             num_feat=int(net.get("num_feat", 64)),
             num_block=int(net.get("num_block", 23)),
             num_grow_ch=int(net.get("num_grow_ch", 32)),
+            remat=bool(net.get("remat", False)),
+            scan_body=bool(net.get("scan_body", False)),
         )
     if arch == "SRVGGNetCompact":
         upscale = int(net.get("upscale", scale))
@@ -447,21 +542,53 @@ def _parse_optimizer(
     train: Mapping[str, Any],
     key: str,
     scheduler: Mapping[str, Any],
+    *,
+    total_iter: int = 1_000_000,
 ) -> OptimizerConfig:
     optim = _section(train, key)
-    opt_type = optim.get("type", "Adam")
-    if opt_type != "Adam":
-        raise ValueError(f"Unsupported optimizer type '{opt_type}' in train.{key}")
-    sched_type = scheduler.get("type", "MultiStepLR")
-    if sched_type != "MultiStepLR":
-        raise ValueError(f"Unsupported scheduler type '{sched_type}'")
+    opt_type_raw = str(optim.get("type", "Adam"))
+    if opt_type_raw == "Adam":
+        opt_type = OptimizerType.ADAM
+    elif opt_type_raw == "AdamW":
+        opt_type = OptimizerType.ADAMW
+    else:
+        raise ValueError(f"Unsupported optimizer type '{opt_type_raw}' in train.{key}")
+
+    sched_type_raw = str(scheduler.get("type", "MultiStepLR"))
+    if sched_type_raw == "MultiStepLR":
+        sched_type = ScheduleType.MULTISTEP
+    elif sched_type_raw in {"CosineAnnealingLR", "Cosine"}:
+        sched_type = ScheduleType.COSINE
+    else:
+        raise ValueError(f"Unsupported scheduler type '{sched_type_raw}'")
+
     betas = optim.get("betas", [0.9, 0.99])
+    lr = float(optim.get("lr", 2e-4))
+    decay_steps = _optional_int(scheduler.get("T_max"))
+    if decay_steps is None:
+        decay_steps = _optional_int(scheduler.get("decay_steps"))
+    if sched_type == ScheduleType.COSINE and decay_steps is None:
+        decay_steps = total_iter
+    eta_min = scheduler.get("eta_min")
+    min_lr_ratio = (
+        float(eta_min) / lr if eta_min is not None else float(scheduler.get("min_lr_ratio", 0.0))
+    )
     return OptimizerConfig(
-        learning_rate=float(optim.get("lr", 2e-4)),
+        learning_rate=lr,
         betas=(float(betas[0]), float(betas[1])),
+        eps=float(optim.get("eps", 1e-8)),
         weight_decay=float(optim.get("weight_decay", 0.0)),
         milestones=tuple(int(m) for m in scheduler.get("milestones", ())),
         gamma=float(scheduler.get("gamma", 0.5)),
+        grad_clip_norm=(
+            None if optim.get("grad_clip_norm") is None else float(optim["grad_clip_norm"])
+        ),
+        optimizer_type=opt_type,
+        schedule_type=sched_type,
+        warmup_steps=int(scheduler.get("warmup_steps", 0)),
+        decay_steps=decay_steps,
+        min_lr_ratio=min_lr_ratio,
+        grad_accum_steps=int(optim.get("grad_accum_steps", 1)),
     )
 
 
@@ -568,6 +695,7 @@ def load_train_config(
     train = _section(opt, "train")
     scheduler = _section(train, "scheduler")
     val = _section(opt, "val")
+    total_iter = int(train.get("total_iter", 1_000_000))
 
     pixel = _section(train, "pixel_opt")
     if pixel and pixel.get("type", "L1Loss") != "L1Loss":
@@ -577,12 +705,12 @@ def load_train_config(
     common: dict[str, Any] = {
         "net_g": _parse_generator(opt, scale),
         "degradation": _parse_degradation(opt, scale),
-        "optim_g": _parse_optimizer(train, "optim_g", scheduler),
+        "optim_g": _parse_optimizer(train, "optim_g", scheduler, total_iter=total_iter),
         "ema": EMAConfig(decay=float(train.get("ema_decay", 0.999))),
         "pixel_loss_weight": float(pixel.get("loss_weight", 1.0)),
         "high_order_degradation": bool(opt.get("high_order_degradation", True)),
         "pool_size": _optional_int(pool_size),
-        "total_iter": int(train.get("total_iter", 1_000_000)),
+        "total_iter": total_iter,
         "seed": seed,
         "val_freq": _optional_int(val.get("val_freq")),
         "log_freq": int(_section(opt, "logger").get("print_freq", 100)),
@@ -619,7 +747,7 @@ def load_train_config(
         )
         return RealESRGANTrainConfig(
             net_d=_parse_discriminator(opt),
-            optim_d=_parse_optimizer(train, "optim_d", scheduler),
+            optim_d=_parse_optimizer(train, "optim_d", scheduler, total_iter=total_iter),
             perceptual=perceptual,
             gan=gan_cfg,
             l1_gt_usm=bool(opt.get("l1_gt_usm", True)),

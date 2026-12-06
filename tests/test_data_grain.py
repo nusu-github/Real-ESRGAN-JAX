@@ -9,6 +9,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import orbax.checkpoint as ocp
+import pytest
 from PIL import Image
 
 from realesrgan_jax.data import (
@@ -197,3 +198,64 @@ def test_paired_image_source_and_synchronized_crop_augmentation(tmp_path: Path) 
     # every 2x2 block of GT must still exactly equal the corresponding LQ pixel!
     gt_down = gt_b.reshape(2, 16, 2, 16, 2, 3).mean(axis=(2, 4))
     np.testing.assert_allclose(gt_down, lq_b, atol=1e-6)
+
+
+def test_dataset_disjoint_sharding_and_mp_prefetch(tmp_path: Path) -> None:
+    gt_dir = tmp_path / "nested_gt"
+    paths = _write_synthetic_images(gt_dir / "sub", count=6, sizes=[(24, 24)])
+
+    with pytest.raises(ValueError, match="shard_index"):
+        DatasetConfig(gt_root=gt_dir, shard_index=0)
+    with pytest.raises(ValueError, match="shard_count"):
+        DatasetConfig(gt_root=gt_dir, shard_index=2, shard_count=2)
+
+    shard0 = list(
+        build_realesrgan_dataset(
+            DatasetConfig(
+                gt_root=gt_dir,
+                crop_size=16,
+                batch_size=1,
+                shuffle=False,
+                num_epochs=1,
+                shard_index=0,
+                shard_count=2,
+                include_paths=True,
+            )
+        )
+    )
+    shard1 = list(
+        build_realesrgan_dataset(
+            DatasetConfig(
+                gt_root=gt_dir,
+                crop_size=16,
+                batch_size=1,
+                shuffle=False,
+                num_epochs=1,
+                shard_index=1,
+                shard_count=2,
+                include_paths=True,
+            )
+        )
+    )
+    seen0 = {str(b["gt_path"][0]) for b in shard0}
+    seen1 = {str(b["gt_path"][0]) for b in shard1}
+    assert len(shard0) == len(shard1) == 3
+    assert seen0.isdisjoint(seen1)
+    assert seen0 | seen1 == {str(p) for p in paths}
+
+    mp_batches = list(
+        build_realesrgan_dataset(
+            DatasetConfig(
+                gt_root=gt_dir,
+                crop_size=16,
+                batch_size=2,
+                num_epochs=1,
+                worker_count=2,
+                worker_buffer_size=2,
+            )
+        )
+    )
+    assert len(mp_batches) == 3
+    for batch in mp_batches:
+        assert batch["gt"].shape == (2, 16, 16, 3)
+        assert bool(np.all(np.isfinite(batch["gt"])))

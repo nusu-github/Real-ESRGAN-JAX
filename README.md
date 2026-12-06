@@ -29,8 +29,18 @@ Image super-resolution and blind face restoration implementing Real-ESRGAN, Basi
 
 ## Installation
 
+CPU backend (default):
+
 ```bash
 uv sync --group dev
+```
+
+For CUDA 13, CUDA 12, or Cloud TPU accelerators:
+
+```bash
+uv sync --group dev --extra cuda13
+# or: uv sync --group dev --extra cuda12
+# or: uv sync --group dev --extra tpu
 ```
 
 To also install CPU PyTorch/torchvision for running upstream numerical parity tests:

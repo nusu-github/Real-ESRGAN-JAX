@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import contextlib
 import logging
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 import grain
@@ -142,6 +144,15 @@ def _maybe_resume(
     _LOGGER.info("Resumed %s training from step %d", state.stage, step)
 
 
+def _validate_trace_steps(trace_steps: tuple[int, int] | None) -> tuple[int, int] | None:
+    if trace_steps is None:
+        return None
+    start, stop = trace_steps
+    if start < 1 or stop < start:
+        raise ValueError(f"trace_steps must satisfy 1 <= start <= stop, got {trace_steps}")
+    return start, stop
+
+
 def _run_loop[S: TrainState](
     state: S,
     config: RealESRNetTrainConfig | RealESRGANTrainConfig,
@@ -153,38 +164,82 @@ def _run_loop[S: TrainState](
     mesh: DataParallelMesh | None,
     max_steps: int | None,
     resume: bool,
+    trace_dir: str | Path | None = None,
+    trace_steps: tuple[int, int] | None = None,
 ) -> TrainResult[S]:
-    _maybe_resume(state, data, checkpointer, resume)
-    _place_state(state, mesh)
-    result = TrainResult(state=state)
-    base_key = jax.random.PRNGKey(config.seed)
-    end = config.total_iter
-    if max_steps is not None:
-        end = min(end, state.step + max_steps)
-    iterator = data if isinstance(data, grain.DatasetIterator) else None
+    resolved_trace_steps = _validate_trace_steps(trace_steps)
+    with contextlib.ExitStack() as stack:
+        if mesh is not None:
+            stack.enter_context(jax.set_mesh(mesh.mesh))
+        _place_state(state, mesh)
+        _maybe_resume(state, data, checkpointer, resume)
 
-    for step in range(state.step + 1, end + 1):
-        batch = _select_batch(next(data), config.high_order_degradation, mesh)
-        key = jax.random.fold_in(base_key, step)
-        metrics = step_fn(state, batch, key, step)
-        state.step = step
+        result = TrainResult(state=state)
+        base_key = jax.random.key(config.seed)
+        end = config.total_iter
+        if max_steps is not None:
+            end = min(end, state.step + max_steps)
+        iterator = data if isinstance(data, grain.DatasetIterator) else None
 
-        if step % config.log_freq == 0 or step == end:
-            record = {"step": float(step), **_metrics_to_floats(metrics)}
-            result.history.append(record)
-            _LOGGER.info("[%s] %s", state.stage, record)
+        trace_window: tuple[int, int] | None = None
+        if trace_dir is not None and end > state.step:
+            if resolved_trace_steps is not None:
+                trace_window = resolved_trace_steps
+            elif end - state.step >= 3:
+                trace_window = (state.step + 2, min(end, state.step + 5))
+            else:
+                trace_window = (state.step + 1, end)
 
-        if val_data is not None and config.val_freq is not None and step % config.val_freq == 0:
-            scores = evaluate_sr_model(_eval_model(state), val_data, crop_border=config.scale)
-            result.validation.append({"step": float(step), **scores})
-            _LOGGER.info("[%s] validation %s", state.stage, result.validation[-1])
+        tracing_active = False
+        try:
+            for step in range(state.step + 1, end + 1):
+                if (
+                    trace_dir is not None
+                    and trace_window is not None
+                    and not tracing_active
+                    and trace_window[0] <= step <= trace_window[1]
+                ):
+                    trace_path = Path(trace_dir)
+                    trace_path.mkdir(parents=True, exist_ok=True)
+                    jax.profiler.start_trace(str(trace_path))
+                    tracing_active = True
+
+                with jax.profiler.StepTraceAnnotation("train", step_num=step):
+                    batch = _select_batch(next(data), config.high_order_degradation, mesh)
+                    key = jax.random.fold_in(base_key, step)
+                    metrics = step_fn(state, batch, key, step)
+                state.step = step
+
+                if tracing_active and trace_window is not None and step >= trace_window[1]:
+                    jax.block_until_ready(metrics)
+                    jax.profiler.stop_trace()
+                    tracing_active = False
+
+                if step % config.log_freq == 0 or step == end:
+                    record = {"step": float(step), **_metrics_to_floats(metrics)}
+                    result.history.append(record)
+                    _LOGGER.info("[%s] %s", state.stage, record)
+
+                if (
+                    val_data is not None
+                    and config.val_freq is not None
+                    and step % config.val_freq == 0
+                ):
+                    scores = evaluate_sr_model(
+                        _eval_model(state), val_data, crop_border=config.scale
+                    )
+                    result.validation.append({"step": float(step), **scores})
+                    _LOGGER.info("[%s] validation %s", state.stage, result.validation[-1])
+
+                if checkpointer is not None:
+                    checkpointer.save(step, state, data_iterator=iterator, force=step == end)
+        finally:
+            if tracing_active:
+                jax.profiler.stop_trace()
 
         if checkpointer is not None:
-            checkpointer.save(step, state, data_iterator=iterator, force=step == end)
-
-    if checkpointer is not None:
-        checkpointer.wait_until_finished()
-    return result
+            checkpointer.wait_until_finished()
+        return result
 
 
 def train_realesrnet(
@@ -198,10 +253,12 @@ def train_realesrnet(
     mesh: DataParallelMesh | None = None,
     max_steps: int | None = None,
     resume: bool = True,
+    trace_dir: str | Path | None = None,
+    trace_steps: tuple[int, int] | None = None,
 ) -> TrainResult[RealESRNetState]:
     """Train a Real-ESRNet generator (stage 1, L1 only).
 
-    Iteration ``t`` (1-based) uses the PRNG key ``fold_in(PRNGKey(config.seed), t)``,
+    Iteration ``t`` (1-based) uses the PRNG key ``fold_in(jax.random.key(config.seed), t)``,
     so a run resumed from a checkpoint reproduces the uninterrupted run.
 
     Args:
@@ -216,6 +273,8 @@ def train_realesrnet(
         max_steps: Stop after this many iterations in this call (before
             ``config.total_iter``); the final step is always checkpointed.
         resume: Restore the latest checkpoint (state and iterator) before training.
+        trace_dir: Optional directory to write an XProf trace window.
+        trace_steps: Optional inclusive ``(start, stop)`` 1-based step window for tracing.
 
     Returns:
         The trained state with logged metrics and validation scores.
@@ -243,6 +302,8 @@ def train_realesrnet(
         mesh=mesh,
         max_steps=max_steps,
         resume=resume,
+        trace_dir=trace_dir,
+        trace_steps=trace_steps,
     )
 
 
@@ -257,6 +318,8 @@ def train_realesrgan(
     mesh: DataParallelMesh | None = None,
     max_steps: int | None = None,
     resume: bool = True,
+    trace_dir: str | Path | None = None,
+    trace_steps: tuple[int, int] | None = None,
 ) -> TrainResult[RealESRGANState]:
     """Train a Real-ESRGAN generator and discriminator (stage 2, GAN).
 
@@ -275,6 +338,8 @@ def train_realesrgan(
         mesh: Optional data-parallel mesh.
         max_steps: Stop after this many iterations in this call.
         resume: Restore the latest checkpoint before training.
+        trace_dir: Optional directory to write an XProf trace window.
+        trace_steps: Optional inclusive ``(start, stop)`` 1-based step window for tracing.
 
     Returns:
         The trained state with logged metrics and validation scores.
@@ -311,4 +376,6 @@ def train_realesrgan(
         mesh=mesh,
         max_steps=max_steps,
         resume=resume,
+        trace_dir=trace_dir,
+        trace_steps=trace_steps,
     )

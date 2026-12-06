@@ -92,7 +92,7 @@ class TestDNI:
 
         # Updating a model with interpolated state changes inference seamlessly.
         nnx.update(model_a, s_mid)
-        x = jax.random.uniform(jax.random.PRNGKey(0), (1, 4, 4, 3))
+        x = jax.random.uniform(jax.random.key(0), (1, 4, 4, 3))
         out = model_a(x)
         assert jnp.all(jnp.isfinite(out))
 
@@ -128,7 +128,7 @@ class TestPaddingAndTiling:
             return jnp.repeat(jnp.repeat(tile, scale, axis=1), scale, axis=2)
 
         # Non-divisible size (17x23) exercises interior, edge, and corner tiles.
-        x = jax.random.uniform(jax.random.PRNGKey(5), (1, 17, 23, 3))
+        x = jax.random.uniform(jax.random.key(5), (1, 17, 23, 3))
         tiled = run_tiled(recording_forward, x, scale=scale, tile_size=8, tile_pad=3)
         expected = jnp.repeat(jnp.repeat(x, scale, axis=1), scale, axis=2)
         np.testing.assert_array_equal(tiled, expected)
@@ -157,7 +157,7 @@ class TestPaddingAndTiling:
             seen_shapes.append(tuple(batch_tiles.shape))
             return jit_model(model, batch_tiles)
 
-        x = jax.random.uniform(jax.random.PRNGKey(13), (1, h, w, 3), dtype=jnp.float32)
+        x = jax.random.uniform(jax.random.key(13), (1, h, w, 3), dtype=jnp.float32)
         out_b1 = run_tiled(recording_forward, x, scale=scale, tile_size=8, tile_pad=3)
         calls_b1 = len(seen_shapes)
         seen_shapes.clear()

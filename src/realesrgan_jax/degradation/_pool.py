@@ -66,13 +66,14 @@ def update_pool(
 
     While the pool is filling (``ptr < pool_size``), appends the incoming batch at
     ``ptr`` and returns the incoming ``(lq, gt)`` unchanged. Once full
-    (``ptr == pool_size``), randomly shuffles the pool, pops the first ``B`` pairs
-    as the training batch, and inserts the incoming ``B`` pairs in their place.
+    (``ptr == pool_size``), samples ``B`` distinct pool slots uniformly at random,
+    dequeues those pairs as the training batch, and inserts the incoming ``B``
+    pairs into the sampled slots in place.
 
-    Fully compatible with ``jax.jit``.
+    Fully compatible with ``jax.jit`` and ``AxisType.Explicit`` SPMD sharding.
 
     Args:
-        key: JAX PRNG key used to shuffle the pool when full.
+        key: JAX PRNG key used to sample pool slots when full.
         state: Current immutable ``PoolState``.
         lq: Incoming degraded batch of shape ``(B, H_lq, W_lq, C)``.
         gt: Incoming ground-truth batch of shape ``(B, H_gt, W_gt, C)``.
@@ -98,17 +99,25 @@ def update_pool(
     lq_cast = lq.astype(state.queue_lq.dtype)
     gt_cast = gt.astype(state.queue_gt.dtype)
 
+    lq_sharding = jax.typeof(lq_cast).sharding
+    gt_sharding = jax.typeof(gt_cast).sharding
+    queue_sharding = jax.typeof(state.queue_lq).sharding
+    reshard_boundary = bool(lq_sharding.mesh.explicit_axes) and (
+        lq_sharding != queue_sharding or gt_sharding != queue_sharding
+    )
+    if reshard_boundary:
+        lq_cast = jax.sharding.reshard(lq_cast, queue_sharding)
+        gt_cast = jax.sharding.reshard(gt_cast, queue_sharding)
+
     def _dequeue_and_enqueue(
         operand: tuple[PoolState, ImageNHWC, ImageNHWC],
     ) -> tuple[PoolState, ImageNHWC, ImageNHWC]:
         st, in_lq, in_gt = operand
-        perm = jax.random.permutation(key, pool_size)
-        shuffled_lq = st.queue_lq[perm]
-        shuffled_gt = st.queue_gt[perm]
-        out_lq = shuffled_lq[:batch_size]
-        out_gt = shuffled_gt[:batch_size]
-        new_queue_lq = shuffled_lq.at[:batch_size].set(in_lq)
-        new_queue_gt = shuffled_gt.at[:batch_size].set(in_gt)
+        idx = jax.random.permutation(key, pool_size)[:batch_size]
+        out_lq = st.queue_lq[idx]
+        out_gt = st.queue_gt[idx]
+        new_queue_lq = st.queue_lq.at[idx].set(in_lq)
+        new_queue_gt = st.queue_gt.at[idx].set(in_gt)
         return PoolState(new_queue_lq, new_queue_gt, st.ptr), out_lq, out_gt
 
     def _enqueue_only(
@@ -120,12 +129,16 @@ def update_pool(
         new_ptr = st.ptr + jnp.asarray(batch_size, dtype=jnp.int32)
         return PoolState(new_queue_lq, new_queue_gt, new_ptr), in_lq, in_gt
 
-    return jax.lax.cond(
+    new_state, out_lq, out_gt = jax.lax.cond(
         state.ptr >= pool_size,
         _dequeue_and_enqueue,
         _enqueue_only,
         (state, lq_cast, gt_cast),
     )
+    if reshard_boundary:
+        out_lq = jax.sharding.reshard(out_lq, lq_sharding)
+        out_gt = jax.sharding.reshard(out_gt, gt_sharding)
+    return new_state, out_lq, out_gt
 
 
 @dataclass(frozen=True)
